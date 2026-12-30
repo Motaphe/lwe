@@ -1,0 +1,11 @@
+[Unit]
+Description=Start linux-wallpaperengine on every saved, live output
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/lwe restore
+
+[Install]
+WantedBy=graphical-session.target

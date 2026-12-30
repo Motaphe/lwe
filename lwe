@@ -1,0 +1,2225 @@
+#!/usr/bin/env python3
+"""lwe: per-output linux-wallpaperengine manager for Hyprland.
+
+One systemd user unit per output (lwe@<output>.service) runs linux-wallpaperengine
+with flags built from ~/.config/lwe/config.toml and the current pick in
+~/.local/state/lwe/state.json. The state file is written on every change, never on
+exit.
+
+Every flag LWE r627 has is reachable: per-output --screen-root/--scaling/--clamp,
+--screen-span, --playlist, --fps, --layer, audio, fullscreen-pause, --disable-*,
+--set-property, --assets-dir, --screenshot (the still that a lock screen or matugen
+can use), plus extra_args for anything newer. LWE ignores unknown flags
+silently, so this script validates config keys and values itself.
+
+An output can also show a plain image (`lwe set PATH`): awww draws it on the
+background layer and that output's unit stays stopped. [images] in config.toml
+names the library the panel browses (`lwe images`). `lwe library` does the same for
+the Workshop: one JSON the panel reads, with a preview card and a colour per item.
+
+`lwe sfw on|off|toggle` hides Questionable/Mature items (project.json contentrating
+or the cached Steam age tag) from random picks and the panel, and swaps
+any on screen for that output's last safe pick.
+"""
+import argparse
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import random
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("LWE_CONFIG", HOME / ".config/lwe/config.toml"))
+STATE = HOME / ".local/state/lwe/state.json"
+CACHE = HOME / ".cache/lwe"
+FRAMES = CACHE / "frames"
+DATA = HOME / ".local/share/lwe"
+LOCK = CACHE / "lock"
+UNIT = "lwe@{}.service"
+SPAN = "span"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "lwe"
+SUSPENDED = RUNTIME / "suspended"
+GRACE = 8  # seconds a fresh LWE may run without a layer surface (scene still loading)
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
+CARDS = CACHE / "cards"  # previews for the panel: live/ and images/. Per item .jpg, .big.jpg, .lean.jpg and .glow.png
+STILLS = CACHE / "stills"  # real frames of scenes whose author preview is small (`lwe library --render`)
+IMAGES_INDEX = CACHE / "images.json"
+IMAGES_LIST = CACHE / "images.tsv"  # the same for the picker, which may only compute for 25 ms at a time
+LIBRARY_INDEX = CACHE / "library.json"
+LIBRARY_LIST = CACHE / "library.tsv"  # the same for the picker, as for the pictures
+CARD_EDGE = 800  # longest side of a card; the source's own shape is kept
+CARD_BIG = (1920, 1400)  # the box a .big.jpg fits in
+LEAN_H = 800  # height of a .lean.jpg, for the panel's slanted cards
+LEAN_K = 35 / 520  # their slant: must match SLANT in the panel's model.luau
+CARD_VERSION = 4  # raise it to rebuild all but the .jpg
+ASSET_COPIES = DATA / "assets"
+ASSET_FIX = "softblend1"  # upstream issue #761; PR #763 makes this unnecessary
+ASSET_FIX_ENGINE = "a0ddce58"  # engine build the fix was written for
+TRANSITIONS = {"none", "simple", "fade", "left", "right", "top", "bottom", "wipe", "wave", "grow", "center", "any", "outer", "random"}
+RATINGS = CACHE / "ratings.json"  # Workshop id -> Steam age rating; project.json can disagree
+NSFW_RATINGS = {"questionable", "mature"}
+
+SETTINGS = {  # key: (default, validator)
+    "fps": (30, lambda v: isinstance(v, int) and 1 <= v <= 240),
+    "scaling": ("fill", lambda v: v in ("stretch", "fit", "fill", "default")),
+    "clamp": ("", lambda v: v in ("", "clamp", "border", "repeat")),
+    "layer": ("bottom", lambda v: v in ("background", "bottom", "top", "overlay")),
+    "silent": (True, lambda v: isinstance(v, bool)),
+    "volume": (0, lambda v: isinstance(v, int) and 0 <= v <= 100),
+    "noautomute": (True, lambda v: isinstance(v, bool)),
+    "no_audio_processing": (True, lambda v: isinstance(v, bool)),
+    "fullscreen_pause": (True, lambda v: isinstance(v, bool)),
+    "fullscreen_pause_only_active": (False, lambda v: isinstance(v, bool)),
+    "fullscreen_pause_ignore_appid": ([], lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v)),
+    "disable_particles": (False, lambda v: isinstance(v, bool)),
+    "disable_mouse": (False, lambda v: isinstance(v, bool)),
+    "disable_parallax": (False, lambda v: isinstance(v, bool)),
+    "media": ("auto", lambda v: v in ("auto", True, False)),
+    "screenshot_delay": (90, lambda v: isinstance(v, int) and 1 <= v <= 6000),
+    "extra_args": ([], lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v)),
+}
+WALLPAPER_ONLY = {"properties", "source"}
+OUTPUT_ONLY = {"native_playlist"}
+TOP_LEVEL = {"binary", "workshop", "assets", "primary", "busy", "defaults", "outputs", "wallpapers", "hooks", "images"}
+RECENT_MAX = 50  # `set random` skips up to this many of the last shown wallpapers
+
+
+def die(msg, code=1):
+    print(f"lwe: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg):
+    print(f"lwe: warning: {msg}", file=sys.stderr)
+
+
+# ---- config / state -----------------------------------------------------------
+
+def connected_outputs():
+    """Names of the connected monitors, from the kernel: also works before the compositor answers."""
+    found = []
+    for s in sorted(Path("/sys/class/drm").glob("card*-*/status")):
+        try:
+            if s.read_text().strip() == "connected":
+                found.append(s.parent.name.split("-", 1)[1])
+        except OSError:
+            pass
+    return found
+
+
+def load_config():
+    cfg = {}
+    if CONFIG.exists():
+        with open(CONFIG, "rb") as f:
+            cfg = tomllib.load(f)
+    for key in cfg:
+        if key not in TOP_LEVEL:
+            warn(f"{CONFIG}: unknown top-level key {key!r}")
+
+    def check(table, where, extra=()):
+        for k, v in table.items():
+            if k in extra:
+                continue
+            if k not in SETTINGS:
+                warn(f"{where}: unknown key {k!r} (LWE would ignore it silently, so it is rejected here)")
+            elif not SETTINGS[k][1](v):
+                die(f"{where}: bad value for {k}: {v!r}")
+
+    check(cfg.get("defaults", {}), "[defaults]")
+    for name, t in cfg.get("outputs", {}).items():
+        check(t, f"[outputs.{name}]", OUTPUT_ONLY)
+    for wid, t in cfg.get("wallpapers", {}).items():
+        check(t, f"[wallpapers.{wid}]", WALLPAPER_ONLY)
+    cfg.setdefault("binary", "linux-wallpaperengine")
+    cfg["workshop"] = Path(os.path.expanduser(cfg.get("workshop", "~/.steam/root/steamapps/workshop/content/431960")))
+    cfg.setdefault("assets", "")
+    primary = cfg.get("primary") or connected_outputs() or [""]
+    names = [primary] if isinstance(primary, str) else primary
+    cfg["primary"] = next((n for n in names if list(Path("/sys/class/drm").glob(f"card*-{n}"))), names[-1])
+    for k in cfg.get("hooks", {}):
+        if k not in ("frame", "theme"):
+            warn(f"[hooks]: unknown key {k!r}")
+    im = cfg.setdefault("images", {})
+    for k in im:
+        if k not in ("root", "exclude", "prefer", "transition", "transition_seconds", "transition_fps"):
+            warn(f"[images]: unknown key {k!r}")
+    tr = im.get("transition", "fade")
+    im["transition"] = tr if isinstance(tr, list) else [tr]
+    if not im["transition"] or not all(t in TRANSITIONS for t in im["transition"]):
+        die(f"[images]: bad value for transition: {tr!r}")
+    for k, d in (("transition_seconds", 0.7), ("transition_fps", 60)):
+        im.setdefault(k, d)
+        if isinstance(im[k], bool) or not isinstance(im[k], (int, float)) or not 0 < im[k] <= 255:
+            die(f"[images]: bad value for {k}: {im[k]!r}")
+    im["root"] = Path(os.path.expanduser(im.get("root", "~/Pictures/wallpapers")))
+    im["exclude"] = [str(x).strip("/") for x in im.get("exclude", [])]
+    im["prefer"] = [str(x).strip("/") for x in im.get("prefer", [])]
+    return cfg
+
+
+def used_from_frames():
+    used = {}
+    for f in FRAMES.glob("*.png"):
+        m = re.fullmatch(r".+-(\d{5,})\.png", f.name)
+        if m:
+            used[m.group(1)] = max(used.get(m.group(1), 0), int(f.stat().st_mtime))
+    return used
+
+
+def load_state():
+    try:
+        st = json.loads(STATE.read_text())
+    except FileNotFoundError:
+        st = {}
+    except json.JSONDecodeError as e:
+        die(f"{STATE} is corrupt ({e}); fix or delete it")
+    for k, v in (("outputs", {}), ("properties", {}), ("overrides", {}),
+                 ("settings", {}), ("settings_defaults", {}), ("span", None), ("sfw", False), ("last_sfw", {})):
+        st.setdefault(k, v)
+    st.pop("playlists", None)  # an older version's playlists
+    if "used" not in st:  # id -> when it was last put on screen; older picks from their stills
+        st["used"] = used_from_frames()
+    # A suspend lasts one session: kept on tmpfs so a reboot always starts animated.
+    st["suspended"] = SUSPENDED.exists()
+    return st
+
+
+def save_state(st):
+    st = dict(st)
+    if st.pop("suspended", False):
+        SUSPENDED.parent.mkdir(parents=True, exist_ok=True)
+        SUSPENDED.touch()
+    else:
+        SUSPENDED.unlink(missing_ok=True)
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, indent=2, sort_keys=True) + "\n")
+    os.replace(tmp, STATE)
+
+
+def assign(cfg, st, out, wid):
+    """Record `wid` as what `out` shows."""
+    st["outputs"][out] = {"id": wid, "set_at": datetime.now().isoformat(timespec="seconds")}
+    st["used"][wid] = int(time.time())
+    if not is_nsfw(cfg, wid):
+        st["last_sfw"][out] = wid
+
+
+class Lock:
+    """Serialises state changes and reconcile runs across concurrent callers."""
+
+    def __enter__(self):
+        LOCK.parent.mkdir(parents=True, exist_ok=True)
+        self.f = open(LOCK, "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+# ---- wallpapers ---------------------------------------------------------------
+
+def project(d):
+    try:
+        p = json.loads((Path(d) / "project.json").read_text(errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        p = {}
+    p["type"] = str(p.get("type", "")).lower()
+    return p
+
+
+def preview_of(d):
+    p = project(d).get("preview")
+    if p and (Path(d) / p).exists():
+        return Path(d) / p
+    return next(iter(sorted(Path(d).glob("preview.*"))), None)
+
+
+def is_image(wid):
+    """Image ids are absolute paths to a picture; everything else is a Wallpaper Engine item."""
+    return isinstance(wid, str) and wid.startswith("/") and Path(wid).suffix.lower() in IMAGE_EXTS
+
+
+def resolve(cfg, target, images=False):
+    """Workshop id, wallpaper directory, or any file inside one.
+    With `images`, a picture outside any Workshop item resolves to itself."""
+    t = os.path.expanduser(str(target))
+    f = Path(t)
+    if images and f.suffix.lower() in IMAGE_EXTS and f.is_file() and not (f.parent / "project.json").exists():
+        return str(f.resolve()), f.resolve()
+    if re.fullmatch(r"\d+", t):
+        d = cfg["workshop"] / t
+    else:
+        d = Path(t).resolve()
+        if d.is_file():
+            d = d.parent
+    if not (d / "project.json").exists():
+        die(f"{target}: not a Wallpaper Engine item (no project.json in {d})")
+    wid = d.name if d.parent == cfg["workshop"].resolve() or d.parent == cfg["workshop"] else str(d)
+    return wid, d
+
+
+MEDIA_MARKERS = (b"mediaThumbnail", b"mediaPlaybackChanged", b"mediaPropertiesChanged",
+                 b"mediaTimelineChanged", b"mediaStatusChanged", b"mediaThumbnailChanged")
+
+
+def uses_media(d):
+    """Does this item use Wallpaper Engine's media integration (now playing, album art)?
+    Video items cannot; web items may from JS, so they count as yes. Scenes are scanned
+    once (scene.pkg and loose json/js) and cached by project.json mtime."""
+    p = project(d)
+    if p["type"] == "video":
+        return False
+    if p["type"] != "scene":
+        return True
+    cache = CACHE / "media.json"
+    try:
+        known = json.loads(cache.read_text())
+    except (OSError, json.JSONDecodeError):
+        known = {}
+    key, stamp = str(d), (Path(d) / "project.json").stat().st_mtime
+    if known.get(key, {}).get("mtime") == stamp:
+        return known[key]["uses"]
+    hit, keep = False, max(map(len, MEDIA_MARKERS))
+    for f in sorted(Path(d).rglob("*")):
+        if hit or not f.is_file() or f.suffix.lower() not in (".pkg", ".json", ".js"):
+            continue
+        tail = b""
+        with open(f, "rb") as fh:
+            while chunk := fh.read(1 << 20):
+                buf = tail + chunk
+                if any(m in buf for m in MEDIA_MARKERS):
+                    hit = True
+                    break
+                tail = buf[-keep:]
+    CACHE.mkdir(parents=True, exist_ok=True)
+    # Units exec in parallel outside Lock: re-read and write under the cache's own lock.
+    with open(CACHE / "media.lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            known = json.loads(cache.read_text())
+        except (OSError, json.JSONDecodeError):
+            known = {}
+        known[key] = {"mtime": stamp, "uses": hit}
+        tmp = cache.with_suffix(".tmp")
+        tmp.write_text(json.dumps(known))
+        os.replace(tmp, cache)
+    return hit
+
+
+def item_dir(cfg, wid):
+    return cfg["workshop"] / wid if re.fullmatch(r"\d+", wid) else Path(wid)
+
+
+def source_dir(cfg, st, wid):
+    """The directory LWE actually loads: a `lwe shrink` copy or a configured source wins."""
+    for cand in (st["overrides"].get(wid), cfg.get("wallpapers", {}).get(wid, {}).get("source")):
+        if cand and (Path(os.path.expanduser(cand)) / "project.json").exists():
+            return Path(os.path.expanduser(cand))
+    return item_dir(cfg, wid)
+
+
+def steam_ratings():
+    try:
+        return json.loads(RATINGS.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def is_nsfw(cfg, wid, ratings=None):
+    """Questionable or Mature by the item's own contentrating or by its Steam age tag
+    (the AzPepoze and jagrat7 frontends read only contentrating). Pictures count as safe."""
+    if not wid or is_image(wid):
+        return False
+    if str(project(item_dir(cfg, wid)).get("contentrating", "")).lower() in NSFW_RATINGS:
+        return True
+    ratings = steam_ratings() if ratings is None else ratings
+    return str(ratings.get(Path(wid).name, "")).lower() in NSFW_RATINGS
+
+
+def refresh_ratings(cfg, ids=None):
+    """Cache Steam's age rating for library items not cached yet. Best effort: offline keeps the cache."""
+    import urllib.parse
+    import urllib.request
+    known = steam_ratings()
+    ids = [i for i in (ids or [x["id"] for x in library(cfg)]) if i.isdigit() and i not in known]
+    for n in range(0, len(ids), 100):
+        chunk = ids[n:n + 100]
+        body = urllib.parse.urlencode({"itemcount": len(chunk), **{f"publishedfileids[{k}]": x for k, x in enumerate(chunk)}})
+        req = urllib.request.Request("https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
+                                     data=body.encode(), headers={"User-Agent": "lwe"})
+        try:
+            items = json.load(urllib.request.urlopen(req, timeout=20))["response"]["publishedfiledetails"]
+        except Exception as e:
+            warn(f"Steam ratings lookup failed ({e}); using project.json only")
+            break
+        for x in items:
+            tags = {t.get("tag") for t in x.get("tags", [])} if x.get("result") == 1 else set()
+            known[x["publishedfileid"]] = next((r for r in ("Mature", "Questionable", "Everyone") if r in tags), "Everyone")
+    CACHE.mkdir(parents=True, exist_ok=True)
+    tmp = RATINGS.with_suffix(f".{os.getpid()}.tmp")  # per-process: panel and keybind run this concurrently
+    tmp.write_text(json.dumps(known))
+    os.replace(tmp, RATINGS)
+    return known
+
+
+def library(cfg):
+    items = []
+    for d in sorted(cfg["workshop"].iterdir()) if cfg["workshop"].is_dir() else []:
+        if (d / "project.json").exists():
+            p = project(d)
+            items.append({"id": d.name, "title": p.get("title", d.name), "type": p["type"] or "?",
+                          "dir": str(d), "preview": str(preview_of(d) or ""),
+                          "tags": [t for t in p.get("tags", []) if isinstance(t, str)],
+                          "nsfw": str(p.get("contentrating", "")).lower() in NSFW_RATINGS})
+    return items
+
+
+def image_files(cfg):
+    root, exclude = cfg["images"]["root"], set(cfg["images"]["exclude"])
+    for dirpath, dirs, files in os.walk(root, followlinks=True):
+        rel = Path(dirpath).relative_to(root)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and (rel / d).as_posix() not in exclude)
+        for f in sorted(files):
+            if Path(f).suffix.lower() in IMAGE_EXTS and not f.startswith("."):
+                yield Path(dirpath) / f
+
+
+def image_size(path):
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = 400_000_000  # 8K+ panoramas are fine; the default warns at 89 MP
+    with Image.open(path) as im:
+        w, h = im.size
+        try:
+            if im.getexif().get(274) in (5, 6, 7, 8):  # EXIF orientation: rotated a quarter turn
+                w, h = h, w
+        except Exception:
+            pass
+    return w, h
+
+
+HUES = ((15, "red"), (42, "orange"), (68, "yellow"), (165, "green"), (195, "teal"), (250, "blue"), (290, "purple"), (340, "pink"), (361, "red"))
+
+
+def main_colour(im):
+    """(name, #rrggbb) of what a picture mostly looks like. Near-grey pictures are "mono"."""
+    import colorsys
+    from collections import defaultdict
+    small = im.convert("RGB").resize((24, 24))
+    weight, total, sums = defaultdict(float), 0.0, defaultdict(lambda: [0.0, 0.0, 0.0])
+    for r, g, b in small.get_flattened_data() if hasattr(small, "get_flattened_data") else small.getdata():
+        h, sat, val = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+        w = sat * val
+        total += w
+        name = next(n for top, n in HUES if h * 360 < top)
+        weight[name] += w
+        for k, c in enumerate((r, g, b)):
+            sums[name][k] += c * w
+    if total / (small.width * small.height) < 0.07:
+        r, g, b = small.resize((1, 1)).getpixel((0, 0))
+        return "mono", f"#{r:02x}{g:02x}{b:02x}"
+    top = max(weight, key=weight.get)
+    return top, "#" + "".join(f"{round(c / weight[top]):02x}" for c in sums[top])
+
+
+def open_picture(src, edge):
+    from PIL import Image, ImageOps
+    Image.MAX_IMAGE_PIXELS = 400_000_000
+    with Image.open(src) as im:
+        size = im.size
+        im.draft("RGB", (edge * 2, edge * 2))  # JPEG: decode at reduced scale
+        im = ImageOps.exif_transpose(im)
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGBA")
+            bg = Image.new("RGB", im.size, (0, 0, 0))
+            bg.paste(im, mask=im.getchannel("A"))
+            im = bg
+        return im.convert("RGB"), size
+
+
+def smooth(im):
+    """A small author preview (often a 256 px GIF) enlarged up to three times, softly: the shell would show its pixels."""
+    from PIL import Image, ImageFilter
+    if max(im.size) >= CARD_EDGE:
+        return im
+    zoom = min(3, CARD_EDGE / max(im.size))
+    im = im.filter(ImageFilter.GaussianBlur(0.6)).resize((round(im.width * zoom), round(im.height * zoom)), Image.Resampling.LANCZOS)
+    return im.filter(ImageFilter.UnsharpMask(2, 60, 2))
+
+
+def lean(im):
+    """The picture leaning left by LEAN_K. The panel slants its cards by the same amount to the right, so on screen the
+    card is slanted and the picture in it stands upright."""
+    from PIL import Image
+    h = LEAN_H
+    w = round(h * min(im.width / im.height, 16 / 9))
+    zoom = max((w + LEAN_K * h) / im.width, h / im.height)  # the slant needs a little more width than the card has
+    im = im.resize((round(im.width * zoom), round(im.height * zoom)), Image.Resampling.LANCZOS)
+    x, y = (im.width - w) / 2, (im.height - h) / 2
+    return im.transform((w, h), Image.Transform.AFFINE, (1, -LEAN_K, x + LEAN_K * h / 2, 0, 1, y), Image.Resampling.BICUBIC)
+
+
+def glow(im):
+    """The picture's colours as a small soft cloud that fades out to all sides: the panel stretches it behind the cards."""
+    from PIL import Image, ImageFilter, ImageOps
+    w, h = 96, 54
+    fade = lambda n: [1 - abs(2 * (i + 0.5) / n - 1) ** 2.2 for i in range(n)]
+    mask = Image.new("L", (w, h))
+    mask.putdata([round(255 * x * y) for y in fade(h) for x in fade(w)])
+    out = ImageOps.fit(im, (w, h), Image.Resampling.BOX).filter(ImageFilter.GaussianBlur(9))
+    out.putalpha(mask)
+    return out
+
+
+def save_card(im, path, kind="JPEG", **options):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    im.save(tmp, kind, **options)
+    os.replace(tmp, path)
+
+
+def make_card(src, dest, dark_ok=True, large=True):
+    """A preview card at `dest` and, if `large`, the `.big.jpg`, `.lean.jpg` and `.glow.png` the panel shows big.
+    Returns the fields the index keeps, or None for an all-dark source when dark_ok is off."""
+    from PIL import Image, ImageStat
+    im, size = open_picture(src, max(CARD_BIG) if large else CARD_EDGE)
+    if not dark_ok and ImageStat.Stat(im.resize((32, 32), Image.Resampling.BOX).convert("L")).mean[0] < 6:
+        return None
+    out = {"sw": size[0], "sh": size[1], "large": CARD_VERSION if large else 0}
+    if large:
+        im.thumbnail(CARD_BIG, Image.Resampling.LANCZOS)
+        im = smooth(im)
+        save_card(im, dest.with_suffix(".big.jpg"), quality=86)
+        save_card(lean(im), dest.with_suffix(".lean.jpg"), quality=86)
+        save_card(glow(im), dest.with_suffix(".glow.png"), "PNG")
+    im.thumbnail((CARD_EDGE, CARD_EDGE), Image.Resampling.LANCZOS)
+    save_card(im, dest, quality=84)
+    hue, colour = main_colour(im)
+    return {**out, "cw": im.width, "ch": im.height, "hue": hue, "colour": colour}
+
+
+def build_cards(items, make, budget, jobs=4):
+    """Run make(item) over `items` for up to `budget` seconds (0: all), at low priority. True per success."""
+    from concurrent.futures import ThreadPoolExecutor
+    if items:
+        os.nice(10)
+    start, made = time.time(), 0
+    with ThreadPoolExecutor(max_workers=jobs) as ex:
+        for n in range(0, len(items), jobs * 4):
+            if budget and time.time() - start > budget:
+                break
+            made += sum(ex.map(make, items[n:n + jobs * 4]))
+    return made
+
+
+def write_index(path, doc):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")  # per-process, as in refresh_ratings
+    tmp.write_text(doc if isinstance(doc, str) else json.dumps(doc))
+    os.replace(tmp, path)
+
+
+def images_list(items):
+    """One line per picture the picker can show, in its name order (ASCII lower case, then the path, by bytes)."""
+    rows = []
+    for i in items:
+        row = [i["id"], i["name"], i["collection"], i["w"], i["h"], int(i["mtime"]), i["bytes"], i["thumb"],
+               i.get("cw", ""), i.get("ch", ""), i.get("hue", ""), i.get("colour", ""), int(bool(i.get("large")))]
+        text = "\t".join(map(str, row)).encode(errors="replace").decode()  # a name that is not UTF-8 is not found anyway
+        if not i.get("bad") and not i.get("dup") and text.count("\t") == len(row) - 1 and "\n" not in text:
+            rows.append((row[1].encode(errors="replace").lower(), row[0].encode(errors="replace"), text))
+    return "".join(r[2] + "\n" for r in sorted(rows))
+
+
+def library_list(items):
+    """One line per Workshop item for the picker, in the order of images_list."""
+    clean = lambda v: re.sub(r"\s+", " ", str(v)).encode(errors="replace").decode()
+    rows = []
+    for i in items:
+        title = clean(i["title"] or i["id"])
+        row = [i["id"], title, i["type"], i["dir"], i["thumb"], int(bool(i.get("large"))), i.get("cw") or "", i.get("ch") or "",
+               i.get("hue") or "", i.get("colour") or "", int(bool(i["nsfw"])), int(bool(i.get("broken"))),
+               ",".join(clean(t).replace(",", " ") for t in i.get("tags") or []), int(i.get("added") or 0)]
+        rows.append((title.encode().lower(), i["id"].encode(), "\t".join(map(str, row))))
+    return "".join(r[2] + "\n" for r in sorted(rows))
+
+
+def drop_cards(folder, items):
+    keep = {Path(i["thumb"]).stem for i in items}
+    for t in folder.iterdir():
+        if t.name.split(".")[0] not in keep:
+            t.unlink(missing_ok=True)
+
+
+def has_card(i, large=True):
+    p = Path(i["thumb"])
+    return "hue" in i and p.exists() and (not large or i.get("large") == CARD_VERSION and p.with_suffix(".lean.jpg").exists())
+
+
+def missing_cards(items, large):
+    """Items with no card at all first, then those that only miss the large files."""
+    todo = [i for i in items if not i.get("bad") and not has_card(i, large(i))]
+    return sorted(todo, key=lambda i: has_card(i, False))
+
+
+def image_index(cfg, budget=0, jobs=4):
+    """Scan [images].root, refresh IMAGES_INDEX, and build missing thumbnails for up to
+    `budget` seconds (0: all). Sizes and thumbs are reused while a file's mtime and size hold."""
+    from concurrent.futures import ThreadPoolExecutor
+    root = cfg["images"]["root"]
+    try:
+        old = {i["id"]: i for i in json.loads(IMAGES_INDEX.read_text()).get("items", [])}
+    except (OSError, json.JSONDecodeError):
+        old = {}
+    files = []
+    for f in image_files(cfg):
+        try:
+            files.append((f, f.stat()))
+        except OSError:
+            pass
+
+    def probe(entry):
+        f, stt = entry
+        key = str(f)
+        prev = old.get(key)
+        if prev and prev.get("mtime") == stt.st_mtime and prev.get("bytes") == stt.st_size and prev.get("sha"):
+            return prev  # keeps "bad": a file that failed once isn't retried until it changes
+        try:
+            w, h = image_size(f)
+            with open(f, "rb") as fh:
+                sha = hashlib.file_digest(fh, "sha1").hexdigest()
+        except ImportError:  # no Pillow: stop, do not call every picture bad
+            raise
+        except Exception as e:
+            warn(f"{f}: unreadable ({e})")
+            return None
+        rel = f.parent.relative_to(root)
+        return {"id": key, "name": f.stem, "collection": "/".join(rel.parts[:2]), "w": w, "h": h,
+                "mtime": stt.st_mtime, "bytes": stt.st_size, "sha": sha}
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        items = [i for i in ex.map(probe, files) if i]
+    # The dumps copy each other: show one copy of identical files, from a [images].prefer dir first.
+    prefer = cfg["images"]["prefer"]
+    rank = lambda i: next((n for n, d in enumerate(prefer) if i["id"].startswith(f"{root}/{d}/")), len(prefer))
+    seen = set()
+    for i in sorted(items, key=rank):
+        i["dup"] = i["sha"] in seen
+        i["thumb"] = str(CARDS / "images" / f"{i['sha'][:20]}.jpg")
+        seen.add(i["sha"])
+    doc = {"root": str(root), "items": items}
+    changed = set(old) != {i["id"] for i in items}
+    dups = sum(1 for i in items if i["dup"])
+    items = [i for i in items if not i["dup"]]
+
+    def one(i):
+        try:
+            i.update(make_card(i["id"], Path(i["thumb"])))
+            return True
+        except ImportError:
+            raise
+        except Exception as e:
+            warn(f"{i['id']}: no thumbnail ({e})")
+            i["bad"] = True  # hidden from the panel; awww would choke on it too
+            return False
+
+    made = build_cards(missing_cards(items, lambda i: True), one, budget, jobs)
+    write_index(IMAGES_INDEX, doc)
+    listed = images_list(items)
+    if not IMAGES_LIST.exists() or IMAGES_LIST.read_text() != listed:
+        write_index(IMAGES_LIST, listed)
+        changed = True
+    drop_cards(CARDS / "images", items)
+    pending = len(missing_cards(items, lambda i: True))
+    return {"total": len(items), "duplicates": dups, "made": made, "pending": pending, "changed": changed or made > 0}
+
+
+def broken_mark(wid):
+    """Exists for a scene LWE cannot draw properly; its card then keeps the author's picture."""
+    return STILLS / f"{wid}.broken"
+
+
+def stills_of(cfg, wid):
+    return [] if broken_mark(wid).exists() else [frame_path(cfg["primary"], wid), STILLS / f"{wid}.jpg"]
+
+
+def card_sources(cfg, item):
+    """Best picture of a Workshop item first: a still rendered here, a frame of the video, the
+    author's preview (often a small square)."""
+    for still in stills_of(cfg, item["id"]):
+        if still.exists():
+            yield still
+    d = Path(item["dir"])
+    video = project(d).get("file") if item["type"] == "video" else None
+    if video and (d / video).exists():
+        tmp = CARDS / "live" / f"{item['id']}.{os.getpid()}.png"
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        for at in ("5", "0"):
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-threads", "1", "-ss", at, "-i", str(d / video), "-frames:v", "1",
+                            "-vf", f"scale='min({CARD_BIG[0]},iw)':-2", str(tmp)], capture_output=True, timeout=60)
+            if tmp.exists() and tmp.stat().st_size:
+                try:
+                    yield tmp
+                finally:
+                    tmp.unlink(missing_ok=True)
+    if item["preview"]:
+        yield Path(item["preview"])
+
+
+def library_index(cfg, budget=0, jobs=4, hidden=False):
+    """LIBRARY_INDEX: everything the panel needs about each Workshop item, so it reads one file. Items the panel's
+    safe filter hides get no large previews unless `hidden`."""
+    try:
+        old = {i["id"]: i for i in json.loads(LIBRARY_INDEX.read_text())["items"]}
+    except (OSError, json.JSONDecodeError, KeyError):
+        old = {}
+    items, ratings = library(cfg), steam_ratings()
+    large = lambda i: hidden or not (i["nsfw"] or str(ratings.get(i["id"], "")).lower() in NSFW_RATINGS)
+    dirs = [i["dir"] for i in items]
+    born = subprocess.run(["stat", "-c", "%W", *dirs], capture_output=True, text=True).stdout.split() if dirs else []
+    for n, i in enumerate(items):
+        i["mtime"] = (Path(i["dir"]) / "project.json").stat().st_mtime
+        i["added"] = int(born[n]) if len(born) == len(items) else int(i["mtime"])
+        i["still"] = any(p.exists() for p in stills_of(cfg, i["id"]))
+        i["broken"] = broken_mark(i["id"]).exists()
+        i["thumb"] = str(CARDS / "live" / f"{i['id']}.jpg")
+        prev = old.get(i["id"], {})
+        if prev.get("mtime") == i["mtime"] and prev.get("still") == i["still"]:
+            i.update({k: prev[k] for k in ("cw", "ch", "sw", "sh", "hue", "colour", "bad", "large") if k in prev})
+
+    def one(i):
+        for src in card_sources(cfg, i):
+            try:
+                if card := make_card(src, Path(i["thumb"]), dark_ok=str(src) == i["preview"], large=large(i)):
+                    i.update(card)
+                    return True
+            except ImportError:
+                raise
+            except Exception as e:
+                warn(f"{i['id']}: {src.name}: {e}")
+        i["bad"] = True  # nothing to draw; still listed, retried when the item changes
+        return False
+
+    made = build_cards(missing_cards(items, large), one, budget, jobs)
+    write_index(LIBRARY_INDEX, {"items": items})
+    listed = library_list(items)
+    relisted = not LIBRARY_LIST.exists() or LIBRARY_LIST.read_text() != listed
+    if relisted:
+        write_index(LIBRARY_LIST, listed)
+    drop_cards(CARDS / "live", items)
+    pending = len(missing_cards(items, large))
+    return {"total": len(items), "made": made, "pending": pending, "changed": relisted or set(old) != {i["id"] for i in items} or made > 0}
+
+
+def sfw_library(cfg):
+    ratings = steam_ratings()
+    return [i for i in library(cfg) if not i["nsfw"] and str(ratings.get(i["id"], "")).lower() not in NSFW_RATINGS]
+
+
+def settings_for(cfg, out, wid, st=None):
+    """built-in < [defaults] < `lwe opt --defaults` < [outputs.X] < [wallpapers.ID] < `lwe opt ID`."""
+    st = st or load_state()
+    s = {k: v[0] for k, v in SETTINGS.items()}
+    s.update({k: v for k, v in cfg.get("defaults", {}).items() if k in SETTINGS})
+    s.update(st["settings_defaults"])
+    if out != SPAN:
+        s.update({k: v for k, v in cfg.get("outputs", {}).get(out, {}).items() if k in SETTINGS})
+    if wid:
+        s.update({k: v for k, v in cfg.get("wallpapers", {}).get(wid, {}).items() if k in SETTINGS})
+        s.update(st["settings"].get(wid, {}))
+    return s
+
+
+ENGINE_ALIASES = {"no_fullscreen_pause": ("fullscreen_pause", lambda v: not v)}  # w-engine panel key names
+
+
+def engine_settings(raw):
+    """Validate UI/CLI engine settings into lwe keys. 'default'/'' means 'no override'."""
+    out = {}
+    for k, v in raw.items():
+        if k in ENGINE_ALIASES:
+            k, conv = ENGINE_ALIASES[k]
+            v = conv(v)
+        if v is None or (v in ("default", "") and k in ("scaling", "clamp", "layer", "fps", "volume", "media")):
+            continue
+        if k == "media" and v in ("on", "off"):
+            v = v == "on"
+        if k == "fullscreen_pause_ignore_appid" and isinstance(v, str):
+            v = [x.strip() for x in v.split(",") if x.strip()]
+        if k not in SETTINGS or k in ("extra_args", "screenshot_delay"):
+            die(f"unknown engine setting {k!r}")
+        if k in ("fps", "volume", "screenshot_delay") and isinstance(v, (float, str)) and str(v).replace(".", "", 1).isdigit():
+            v = int(float(v))
+        if isinstance(v, str) and v in ("true", "false") and isinstance(SETTINGS[k][0], bool):
+            v = v == "true"
+        if not SETTINGS[k][1](v):
+            die(f"bad value for {k}: {v!r}")
+        out[k] = v
+    return out
+
+
+def properties_for(cfg, st, wid):
+    props = dict(cfg.get("wallpapers", {}).get(wid, {}).get("properties", {}))
+    props.update(st["properties"].get(wid, {}))
+    return props
+
+
+def frame_path(out, wid):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", wid)
+    return FRAMES / f"{out}-{safe}.png"
+
+
+# ---- compositor ---------------------------------------------------------------
+
+def hyprctl(what):
+    try:
+        r = subprocess.run(["hyprctl", what, "-j"], capture_output=True, text=True, timeout=5)
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return None
+
+
+def live_outputs():
+    """Outputs with a settled mode: a fresh hotplug reads 0x0 until the modeset lands."""
+    fake_dead = set(filter(None, os.environ.get("LWE_FAKE_DEAD", "").split(",")))  # test hook
+    out = {}
+    for m in hyprctl("monitors") or []:
+        if m.get("width", 0) > 0 and m["name"] not in fake_dead:
+            w, h = m["width"], m["height"]
+            out[m["name"]] = (h, w) if m.get("transform", 0) % 2 else (w, h)
+    return out
+
+
+def focused_output():
+    for m in hyprctl("monitors") or []:
+        if m.get("focused"):
+            return m["name"]
+    return None
+
+
+def surface_pids(out):
+    layers = hyprctl("layers") or {}
+    pids = set()
+    for level in layers.get(out, {}).get("levels", {}).values():
+        for s in level:
+            if s.get("namespace") == "linux-wallpaperengine":
+                pids.add(s.get("pid"))
+    return pids
+
+
+def notify(body, urgency="normal"):
+    subprocess.run(["notify-send", "-a", "lwe", "-u", urgency, "-i", "preferences-desktop-wallpaper",
+                    "Wallpaper", body], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def awww_showing():
+    """output -> image path awww is drawing; {} when awww-daemon is not up."""
+    try:
+        r = subprocess.run(["awww", "query"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    shown = {}
+    for line in r.stdout.splitlines() if r.returncode == 0 else []:
+        m = re.match(r"^:?\s*([^:\s]+): .*currently displaying: image: (.+)$", line)
+        if m:
+            shown[m.group(1)] = m.group(2).strip()
+    return shown
+
+
+def show_image(cfg, out, path, animate=False):
+    """Draw a still under LWE's bottom layer. animate only when no LWE covers the output."""
+    trans = ["--transition-type", "none"]
+    if animate:
+        im = cfg["images"]
+        trans = ["--transition-type", random.choice(im["transition"]), "--transition-duration", str(im["transition_seconds"]),
+                 "--transition-fps", str(int(im["transition_fps"])), "--transition-bezier", ".4,0,.2,1"]
+    try:
+        r = subprocess.run(["awww", "img", "-o", out, "--resize", "crop", *trans, path],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        warn(f"awww on {out}: {e}")
+        return False
+    if r.returncode:
+        warn(f"awww on {out}: {r.stderr.strip() or r.returncode}")
+    return r.returncode == 0
+
+
+# ---- systemd ------------------------------------------------------------------
+
+def systemctl(*args, check=False):
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, check=check)
+
+
+def unit_info(out):
+    r = systemctl("show", UNIT.format(out), "-p", "ActiveState", "-p", "MainPID", "-p", "SubState")
+    info = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    info["MainPID"] = int(info.get("MainPID") or 0)
+    return info
+
+
+def proc_age(pid):
+    try:
+        start = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
+        uptime = float(open("/proc/uptime").read().split()[0])
+        return uptime - start / os.sysconf("SC_CLK_TCK")
+    except (OSError, IndexError, ValueError):
+        return 0
+
+
+def lwe_processes():
+    """pid -> (cmdline list, owning lwe@ unit or None)."""
+    procs = {}
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            if not (p / "comm").read_text().startswith("linux-wallpaper"):
+                continue
+            cmd = (p / "cmdline").read_bytes().split(b"\0")
+            cg = (p / "cgroup").read_text()
+        except OSError:
+            continue
+        m = re.search(r"/lwe@([^/]+)\.service", cg)
+        procs[int(p.name)] = ([c.decode(errors="replace") for c in cmd if c], m.group(1) if m else None)
+    return procs
+
+
+# ---- argv ---------------------------------------------------------------------
+
+def unit_target(cfg, st, out):
+    """(wallpaper id, outputs, native playlist, resolved settings) for one unit."""
+    if out == SPAN:
+        span = st["span"] or die("no span configured")
+        wid, targets = span["id"], span["outputs"]
+    else:
+        entry = st["outputs"].get(out) or die(f"no wallpaper set for {out}")
+        wid, targets = entry.get("id"), [out]
+    native = cfg.get("outputs", {}).get(out, {}).get("native_playlist") if out != SPAN else None
+    return wid, targets, native, settings_for(cfg, out, None if native else wid, st)
+
+
+def build_env(cfg, st, out):
+    """Env for a unit. LWE r627 opens audio outputs even with --silent (upstream PR #634):
+    SDL mixes silence forever and libmpv opens a stream for video audio, holding the sink
+    RUNNING. With nothing needing audio (no automute detector, no visualizer capture),
+    point every backend at nothing. AUDIODEVICE matters: without it libmpv falls through
+    to sndio, which opens a raw ALSA device."""
+    wid, _, native, s = unit_target(cfg, st, out)
+    env = {}
+    if s["media"] is False or (s["media"] == "auto" and not native and not uses_media(source_dir(cfg, st, wid))):
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={RUNTIME / f'bus-{out}'}"
+    if not s["silent"]:
+        return env
+    env["SDL_AUDIODRIVER"] = "dummy"
+    if s["noautomute"] and s["no_audio_processing"]:
+        env.update(PIPEWIRE_REMOTE="lwe-silent-none", PULSE_SERVER="unix:/nonexistent/lwe-silent",
+                   AUDIODEVICE="snd@lwe-silent-none/0", JACK_NO_START_SERVER="1")
+    return env
+
+
+def steam_build(cfg):
+    """(buildid, fully installed) of Wallpaper Engine, from Steam's own manifest."""
+    try:
+        text = (cfg["workshop"].parents[2] / "appmanifest_431960.acf").read_text()
+    except OSError:
+        return None, False
+    get = lambda k: (re.search(rf'"{k}"\s+"(\d+)"', text) or [None, None])[1]
+    return get("buildid"), get("StateFlags") == "4"
+
+
+def soft_blend_guard(text):
+    """The header uses a macro its includer only defines with soft blending on, and LWE hoists the
+    include out of that #if. Guarded on the macro itself, it is skipped exactly when it cannot compile."""
+    return f"#ifdef SOFTBLEND_DEPTH_SAMPLER\n{text.rstrip()}\n#endif\n"
+
+
+def assets_dir(cfg):
+    """--assets-dir for LWE: "" lets it find Steam's files, a path is used as is, and "patched" is
+    our copy of them with ASSET_FIX, rebuilt when Steam updates. Any trouble falls back to Steam's
+    files. The copy must hold real files: LWE refuses links that leave the directory."""
+    if cfg["assets"] != "patched":
+        return os.path.expanduser(cfg["assets"])
+    src = cfg["workshop"].parents[2] / "common/wallpaper_engine/assets"
+    header = Path("shaders/common_softblending.h")
+    build, settled = steam_build(cfg)
+    dest = ASSET_COPIES / f"{build}-{ASSET_FIX}"
+    if build and dest.is_dir():
+        return str(dest)
+    copies = sorted((d for d in ASSET_COPIES.glob(f"*-{ASSET_FIX}") if d.is_dir()), key=lambda d: d.stat().st_mtime)
+    if not settled:  # Steam is mid-update: its files are not consistent yet
+        return str(copies[-1]) if copies else ""
+    if not (src / header).exists():
+        return ""
+    ASSET_COPIES.mkdir(parents=True, exist_ok=True)
+    with open(ASSET_COPIES / "lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if dest.is_dir():
+            return str(dest)
+        tmp = ASSET_COPIES / "new"
+        shutil.rmtree(tmp, ignore_errors=True)
+        r = subprocess.run(["cp", "-a", "--reflink=auto", str(src), str(tmp)], capture_output=True, text=True)
+        try:
+            if r.returncode:
+                raise OSError(r.stderr.strip()[:200])
+            (tmp / header).write_text(soft_blend_guard((src / header).read_text()))
+            os.replace(tmp, dest)
+        except OSError as e:
+            warn(f"patched assets: {e}; using Steam's files")
+            shutil.rmtree(tmp, ignore_errors=True)
+            return ""
+        in_use = " ".join(" ".join(cmd) for cmd, _ in lwe_processes().values())
+        for old in copies:
+            if str(old) not in in_use:
+                shutil.rmtree(old, ignore_errors=True)
+    return str(dest)
+
+
+def assets_args(cfg):
+    d = assets_dir(cfg)
+    return ["--assets-dir", d] if d else []
+
+
+def build_argv(cfg, st, out):
+    """The exact command for one unit. `out` is an output name or SPAN."""
+    wid, targets, native, s = unit_target(cfg, st, out)
+    argv = [cfg["binary"]]
+    if out == SPAN:
+        argv += ["--screen-span", ",".join(targets)]
+    else:
+        argv += ["--screen-root", out]
+    if native:
+        argv += ["--playlist", native]
+    else:
+        argv += ["--bg", str(source_dir(cfg, st, wid))]
+    argv += ["--scaling", s["scaling"]]
+    if s["clamp"]:
+        argv += ["--clamp", s["clamp"]]
+    argv += ["--fps", str(s["fps"]), "--layer", s["layer"]]
+    argv += ["--silent"] if s["silent"] else ["--volume", str(s["volume"])]  # mutually exclusive in LWE
+    if s["noautomute"]:
+        argv.append("--noautomute")
+    if s["no_audio_processing"]:
+        argv.append("--no-audio-processing")
+    if not s["fullscreen_pause"]:
+        argv.append("--no-fullscreen-pause")
+    if s["fullscreen_pause_only_active"]:
+        argv.append("--fullscreen-pause-only-active")
+    for appid in s["fullscreen_pause_ignore_appid"]:
+        argv += ["--fullscreen-pause-ignore-appid", appid]
+    for flag in ("disable_particles", "disable_mouse", "disable_parallax"):
+        if s[flag]:
+            argv.append("--" + flag.replace("_", "-"))
+    argv += assets_args(cfg)
+    if not native:
+        for k, v in properties_for(cfg, st, wid).items():
+            v = ("1" if v else "0") if isinstance(v, bool) else v
+            argv += ["--set-property", f"{k}={v}"]
+    # The running process captures its own still once, then keeps going (LWE
+    # WallpaperApplication.cpp: m_screenShotTaken). No second instance needed.
+    argv += ["--screenshot", str(frame_path(out, f"playlist-{native}" if native else wid)),
+             "--screenshot-delay", str(s["screenshot_delay"])]
+    argv += s["extra_args"]
+    return argv
+
+
+# ---- commands -----------------------------------------------------------------
+
+def managed(st):
+    """Unit instance -> output names it needs live. Span members are not run separately."""
+    spanned = set(st["span"]["outputs"]) if st["span"] else set()
+    units = {o: [o] for o, e in st["outputs"].items() if e.get("id") and not is_image(e["id"]) and o not in spanned}
+    if st["span"]:
+        units[SPAN] = st["span"]["outputs"]
+    return units
+
+
+def restart_units(insts, verb="restart"):
+    # StartLimitBurst exists to stop crash loops, not a user clicking through wallpapers.
+    for i in insts:
+        systemctl("reset-failed", UNIT.format(i))
+        systemctl(verb, UNIT.format(i))
+
+
+def apply_outputs(cfg, st, outs, before):
+    """Start what each output now shows. An image goes on with awww first, then its unit
+    stops, so the switch never flashes black. Images apply even while suspended: awww is
+    what suspend is meant to leave on screen. Returns outputs whose image failed (unit left running)."""
+    units, failed = [], []
+    for out in outs:
+        wid = st["outputs"][out]["id"]
+        if not is_image(wid):
+            units.append(out)
+        elif show_image(cfg, out, wid, animate=is_image(before.get(out))):
+            systemctl("stop", UNIT.format(out))
+            image_hooks(cfg, out, wid)
+        else:
+            failed.append(out)
+    if units and not st["suspended"]:
+        restart_units(units)
+    return failed
+
+
+def outputs_showing(st, wid):
+    return [o for o, e in st["outputs"].items() if e.get("id") == wid]
+
+
+NOISE_MAX = 9.0  # 127 workshop previews and every captured still score < 7; observed garbage stills >= 11
+
+
+def frame_noise(path):
+    """Mean |gray - blur| of a 160x90 thumbnail, in percent. LWE r627 occasionally saves an
+    uninitialised buffer (random coloured blocks) as its --screenshot; that must not reach
+    hyprlock or a retint. None if magick is missing or the file is unreadable."""
+    if not shutil.which("magick"):
+        return None
+    r = subprocess.run(["magick", str(path), "-resize", "160x90!", "-colorspace", "gray",
+                        "(", "+clone", "-blur", "0x2", ")", "-compose", "difference", "-composite",
+                        "-format", "%[fx:mean*100]", "info:"], capture_output=True, text=True)
+    try:
+        return float(r.stdout)
+    except ValueError:
+        return None
+
+
+def frame_black(path):
+    """True for an all-black still. LWE caps --screenshot-delay at 5 frames, so a video that is
+    still loading is saved as a cleared framebuffer; that must not reach hyprlock or a retint."""
+    if not shutil.which("magick"):
+        return False
+    r = subprocess.run(["magick", str(path), "-resize", "160x90!", "-colorspace", "gray",
+                        "-format", "%[fx:maxima]", "info:"], capture_output=True, text=True)
+    try:
+        return float(r.stdout) < 0.02
+    except ValueError:
+        return False
+
+
+def wait_frame(path, since, timeout, alive=None):
+    """True once a fresh, fully written, sane still exists. A garbage or all-black one is moved to .bad.png.
+    With `alive`, also gives up once alive() is false, and polls slower after two minutes."""
+    start, last = time.time(), -1
+    end = start + timeout
+    while time.time() < end:
+        if alive and not alive():
+            return False
+        try:
+            s = path.stat()
+            if s.st_mtime >= since and s.st_size > 0:
+                if s.st_size != last:
+                    last = s.st_size
+                    time.sleep(0.3)
+                    continue
+                n = frame_noise(path)
+                black = frame_black(path)
+                if (n is not None and n > NOISE_MAX) or black:
+                    os.replace(path, path.with_suffix(".bad.png"))
+                    why = "all black" if black else f"noise {n:.1f}"
+                    print(f"lwe: discarded garbage still {path.name} ({why})", file=sys.stderr)
+                    return False
+                return True
+        except FileNotFoundError:
+            if fresh_bad(path, since):
+                return False
+        time.sleep(0.25 if not alive or time.time() - start < 120 else 2)
+    return False
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def preview_still(d, fp):
+    """The item's preview as a single PNG next to its frame (previews are often GIFs, which
+    hooks and matugen would read as many frames). None when there is no preview."""
+    pv = preview_of(d) if d else None
+    if not pv:
+        return None
+    if Path(pv).suffix.lower() != ".gif":
+        return pv
+    out = fp.with_suffix(".preview.png")
+    if not out.exists() or out.stat().st_mtime < Path(pv).stat().st_mtime:
+        r = subprocess.run(["magick", f"{pv}[0]", str(out)], capture_output=True)
+        if r.returncode:
+            return pv
+    return out
+
+
+def fresh_bad(path, since):
+    try:
+        return path.with_suffix(".bad.png").stat().st_mtime >= since
+    except FileNotFoundError:
+        return False
+
+
+def not_recent(pool, used):
+    """`pool` without the wallpapers shown last: at most half of it, so a small library still has a choice."""
+    seen = sorted((i["id"] for i in pool if used.get(i["id"])), key=used.get, reverse=True)
+    skip = set(seen[:min(len(pool) // 2, RECENT_MAX)])
+    return [i for i in pool if i["id"] not in skip]
+
+
+def cmd_set(a, cfg):
+    outs = [a.monitor] if a.monitor not in (None, "all") else None
+    if a.monitor == "all":
+        outs = list(live_outputs())
+    if not outs:
+        outs = [focused_output() or cfg["primary"]]
+    with Lock():
+        st = load_state()
+        if a.target == "random":
+            if a.type == "image":
+                pool = [{"id": str(f)} for f in image_files(cfg)]
+            else:
+                pool = [i for i in (sfw_library(cfg) if st["sfw"] else library(cfg)) if not a.type or i["type"] == a.type]
+            pool or die("library is empty")
+        before = {o: st["outputs"].get(o, {}).get("id") for o in outs}
+        t0 = time.time()
+        for out in outs:
+            if a.target == "random":
+                cur = st["outputs"].get(out, {}).get("id")
+                choice = random.choice([i for i in not_recent(pool, st["used"]) if i["id"] != cur] or pool)
+                wid = choice["id"]
+            else:
+                wid, _ = resolve(cfg, a.target, images=True)
+                if st["sfw"] and is_nsfw(cfg, wid):
+                    die(f"{wid} is rated NSFW and SFW mode is on (`lwe sfw off` first)")
+            if st["span"] and out in st["span"]["outputs"]:
+                systemctl("stop", UNIT.format(SPAN))
+                st["span"] = None
+            assign(cfg, st, out, wid)
+        save_state(st)
+        if st["suspended"] and not any(is_image(st["outputs"][o]["id"]) for o in outs):
+            print("lwe: suspended; saved, will apply on resume", file=sys.stderr)
+            return
+        failed = apply_outputs(cfg, st, outs, before)
+    for out in outs:
+        wid = st["outputs"][out]["id"]
+        if a.wait and is_image(wid):
+            print(wid)
+        elif a.wait:
+            fp = frame_path(out, wid)
+            ok = wait_frame(fp, t0, a.timeout)
+            print(fp if ok else (preview_still(item_dir(cfg, wid), fp) or ""))
+    if failed:
+        die(f"awww could not show the image on {' '.join(failed)} (is awww-daemon running?)")
+
+
+def info_for(cfg, st, out, live, procs):
+    inst = SPAN if st["span"] and out in st["span"]["outputs"] else out
+    wid = st["span"]["id"] if inst == SPAN else st["outputs"].get(out, {}).get("id")
+    if is_image(wid):
+        return {
+            "monitor": out, "primary": out == cfg["primary"], "live": out in live, "size": "x".join(map(str, live[out])) if out in live else None,
+            "id": wid, "title": Path(wid).stem, "type": "image", "dir": None, "source": wid,
+            "preview": wid, "frame": wid, "image": wid, "unit": None, "state": "image", "pid": None,
+            "surface": awww_showing().get(out) == wid, "fps": None,
+            "strays": [pid for pid, (cmd, unit) in procs.items() if unit is None and out in cmd],
+        }
+    d = item_dir(cfg, wid) if wid else None
+    p = project(d) if d else {}
+    u = unit_info(inst)
+    fp = frame_path(inst, wid) if wid else None
+    prev = preview_of(item_dir(cfg, wid)) if wid else None
+    surf = surface_pids(out)
+    return {
+        "monitor": out, "primary": out == cfg["primary"], "live": out in live, "size": "x".join(map(str, live[out])) if out in live else None,
+        "id": wid, "title": p.get("title"), "type": p.get("type"), "dir": str(d) if d else None,
+        "source": str(source_dir(cfg, st, wid)) if wid else None,
+        "preview": str(prev) if prev else None,
+        "frame": str(fp) if fp and fp.exists() else None,
+        "image": str(fp) if fp and fp.exists() else (str(prev) if prev else None),
+        "unit": UNIT.format(inst), "state": u.get("ActiveState"), "pid": u["MainPID"] or None,
+        "surface": bool(u["MainPID"] and u["MainPID"] in surf),
+        "fps": settings_for(cfg, inst, wid, st)["fps"] if wid else None,
+        "nsfw": is_nsfw(cfg, wid) if wid else False,
+        "strays": [pid for pid, (cmd, unit) in procs.items() if unit is None and out in cmd],
+    }
+
+
+def all_outputs(cfg, st, live):
+    seen = list(live) + [o for o in cfg.get("outputs", {}) if o not in live]
+    return seen + [o for o in st["outputs"] if o not in seen]
+
+
+def cmd_get(a, cfg):
+    st, live, procs = load_state(), live_outputs(), lwe_processes()
+    outs = [a.monitor] if a.monitor else all_outputs(cfg, st, live)
+    rows = [info_for(cfg, st, o, live, procs) for o in outs]
+    if a.json:
+        print(json.dumps(rows if not a.monitor else rows[0]))
+        return
+    if st["suspended"]:
+        print("(suspended: `lwe resume` starts the wallpapers again)")
+    for r in rows:
+        flags = [r["state"] or "?", "surface" if r["surface"] else "NO SURFACE" if r["state"] == "active" else ""]
+        print(f"{r['monitor']:<10} {'live' if r['live'] else 'off ':<5} {r['id'] or '-':<12} "
+              f"{(r['type'] or '-'):<6} {r['fps'] or '-':>3}fps  {' '.join(filter(None, flags)):<18} "
+              f"{r['title'] or ''}" + (f"  STRAYS {r['strays']}" if r["strays"] else ""))
+
+
+def cmd_image(a, cfg):
+    st, live, procs = load_state(), live_outputs(), {}
+    r = info_for(cfg, st, a.monitor or cfg["primary"], live, procs)
+    r["image"] or die(f"no image for {r['monitor']}")
+    print(r["image"])
+
+
+def cmd_list(a, cfg):
+    items = [i for i in library(cfg) if not a.type or i["type"] == a.type]
+    if a.json:
+        print(json.dumps(items))
+        return
+    for i in items:
+        print(f"{i['id']:<12} {i['type']:<6} {i['title']}")
+
+
+def kill_strays(st, procs):
+    """LWE processes outside lwe@ units on outputs we manage (other tools, old scripts)."""
+    mine = {o for outs in managed(st).values() for o in outs}
+    for pid, (cmd, unit) in procs.items():
+        if unit is not None or str(FRAMES.parent / "render") in " ".join(cmd):
+            continue
+        targets = {cmd[i + 1] for i, c in enumerate(cmd[:-1]) if c == "--screen-root"}
+        for i, c in enumerate(cmd[:-1]):
+            if c == "--screen-span":
+                targets |= set(cmd[i + 1].split(","))
+        if targets & mine:
+            print(f"lwe: stopping stray linux-wallpaperengine {pid} on {','.join(sorted(targets))}", file=sys.stderr)
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+
+def reconcile_once(cfg, st, live):
+    """One pass. Returns instances still not healthy."""
+    procs = lwe_processes()
+    kill_strays(st, procs)
+    pending = []
+    for inst, outs in managed(st).items():
+        need = all(o in live for o in outs)
+        u = unit_info(inst)
+        if not need:
+            if u.get("ActiveState") in ("active", "activating"):
+                print(f"lwe: {inst}: output gone, stopping (frees its VRAM)", file=sys.stderr)
+                # With its output gone LWE takes SIGTERM but never runs its loop again, so a
+                # plain stop always ran into the 5 s SIGKILL. Nothing left to clean up: kill,
+                # stop (cancels Restart=on-failure), and clear the resulting "failed" state.
+                systemctl("kill", "--signal=SIGKILL", UNIT.format(inst))
+                systemctl("stop", UNIT.format(inst))
+                systemctl("reset-failed", UNIT.format(inst))
+            continue
+        if u.get("ActiveState") != "active" or not u["MainPID"]:
+            restart_units([inst], "start")
+            pending.append(inst)
+            continue
+        if all(u["MainPID"] in surface_pids(o) for o in outs):
+            continue
+        # A process is not a surface: LWE ignores wl_output removal and survives a
+        # reconnect with no layer ("// todo: outputs"), so judge by hyprctl layers.
+        if proc_age(u["MainPID"]) < GRACE:
+            pending.append(inst)
+        else:
+            print(f"lwe: {inst}: running without a surface, restarting", file=sys.stderr)
+            systemctl("restart", UNIT.format(inst))
+            pending.append(inst)
+    shown = None
+    spanned = set(st["span"]["outputs"]) if st["span"] else set()
+    for out, e in st["outputs"].items():
+        wid = e.get("id")
+        if not is_image(wid) or out not in live or out in spanned:
+            continue
+        if not Path(wid).exists():
+            warn(f"{out}: image {wid} is gone; leaving the output as it is")
+            continue
+        if unit_info(out).get("ActiveState") in ("active", "activating"):
+            systemctl("stop", UNIT.format(out))
+        shown = awww_showing() if shown is None else shown
+        if shown.get(out) != wid and not show_image(cfg, out, wid):
+            pending.append(out)  # awww-daemon not up yet (boot): the next attempt retries
+    return pending
+
+
+def cmd_reconcile(a, cfg):
+    with Lock():
+        st = load_state()
+        if st["suspended"]:
+            print("lwe: suspended; nothing to do", file=sys.stderr)
+            return
+        for attempt in range(a.attempts):
+            live = live_outputs()
+            pending = reconcile_once(cfg, st, live)
+            if not pending:
+                return
+            time.sleep(a.delay)
+        live = live_outputs()
+        bad = [i for i in managed(st) if all(o in live for o in managed(st)[i])
+               and not all(unit_info(i)["MainPID"] in surface_pids(o) for o in managed(st)[i])]
+        if bad:
+            notify(f"linux-wallpaperengine will not stay up on: {' '.join(bad)}", "critical")
+            die(f"unhealthy: {' '.join(bad)}")
+
+
+def cmd_stop(a, cfg):
+    st = load_state()
+    insts = list(managed(st)) if a.monitor in (None, "all") else [a.monitor]
+    for i in insts:
+        systemctl("stop", UNIT.format(i))
+
+
+def cmd_restart(a, cfg):
+    with Lock():
+        st = load_state()
+        if st["suspended"]:
+            die("suspended; `lwe resume` first")
+        live = live_outputs()
+        insts = [i for i, o in managed(st).items() if all(x in live for x in o)] if a.monitor in (None, "all") else [a.monitor]
+        images = [o for o, e in st["outputs"].items() if is_image(e.get("id")) and o in live
+                  and (a.monitor in (None, "all") or o == a.monitor)]
+        restart_units([i for i in insts if i not in images])
+        for o in images:
+            show_image(cfg, o, st["outputs"][o]["id"])
+
+
+def cmd_suspend(a, cfg):
+    with Lock():
+        st = load_state()
+        st["suspended"] = True
+        save_state(st)
+    for i in managed(st):
+        systemctl("stop", UNIT.format(i))
+
+
+def cmd_resume(a, cfg):
+    with Lock():
+        st = load_state()
+        st["suspended"] = False
+        save_state(st)
+    a.attempts, a.delay = 5, 2
+    cmd_reconcile(a, cfg)
+
+
+def scene_frame(cfg, st, out, wid, size, dest, timeout=20):
+    """Draw scene `wid` once, off screen in a headless gamescope, and leave the picture at `dest`. True when it is usable.
+    A normal LWE draws, and captures, nothing while windows cover its monitor."""
+    if not shutil.which("gamescope"):
+        return False
+    w, h = map(str, size)
+    s = settings_for(cfg, out, wid, st)
+    tmp = CACHE / "render" / f"{wid}.{os.getpid()}.png"  # lwe_processes() does not take this directory for a stray
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["gamescope", "--backend", "headless", "-W", w, "-H", h, "-w", w, "-h", h, "--",
+           cfg["binary"], "--window", f"0x0x{w}x{h}", "--scaling", s["scaling"], "--silent",
+           "--noautomute", "--no-audio-processing", "--fps", "30", "--screenshot", str(tmp),
+           "--screenshot-delay", str(s["screenshot_delay"]), *assets_args(cfg), *s["extra_args"]]
+    for k, v in properties_for(cfg, st, wid).items():
+        v = ("1" if v else "0") if isinstance(v, bool) else v
+        cmd += ["--set-property", f"{k}={v}"]
+    cmd += ["--bg", str(source_dir(cfg, st, wid))]
+    pr = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                          env={**os.environ, "CRASH_NOTIFY": "off"})
+    try:
+        good = wait_frame(tmp, 0, timeout, alive=lambda: pr.poll() is None)
+        if good:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(tmp, dest)
+    finally:
+        for pid in Path("/proc").glob("[0-9]*"):  # LWE crashes on SIGTERM; gamescope goes with it
+            try:
+                if str(tmp).encode() in (pid / "cmdline").read_bytes() and int(pid.name) not in (os.getpid(), pr.pid):
+                    os.kill(int(pid.name), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
+        try:
+            pr.wait(5)
+        except subprocess.TimeoutExpired:
+            os.killpg(pr.pid, signal.SIGKILL)
+            pr.wait(5)
+        for left in (tmp, tmp.with_suffix(".bad.png")):
+            left.unlink(missing_ok=True)
+    return good
+
+
+def scene_size(d, long=2560):
+    """The shape a scene was made for (portrait phone scenes included), `long` pixels on its long side."""
+    w, h = 16, 9
+    try:
+        data = (Path(d) / "scene.pkg").read_bytes()
+        at = 0
+
+        def number():
+            nonlocal at
+            at += 4
+            return int.from_bytes(data[at - 4:at], "little")
+
+        def text():
+            nonlocal at
+            n = number()
+            at += n
+            return data[at - n:at].decode(errors="replace")
+
+        text()
+        files = [(text(), number(), number()) for _ in range(number())]
+        start, size = next((o, n) for name, o, n in files if name == "scene.json")
+        shape = json.loads(data[at + start:at + start + size])["general"]["orthogonalprojection"]
+        w, h = float(shape["width"]), float(shape["height"])
+    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        pass
+    ratio = max(0.45, min(2.4, w / h if h else 16 / 9))
+    w, h = (long, long / ratio) if ratio >= 1 else (long * ratio, long)
+    return int(w) // 2 * 2, int(h) // 2 * 2
+
+
+SMALL_PREVIEW = 700  # a scene preview with fewer lines than this looks soft in the panel
+
+
+def small_previews(cfg):
+    """Scenes the safe filter shows whose only picture is a small one from their author."""
+    ratings = steam_ratings()
+    library_index(cfg)
+    return [i for i in json.loads(LIBRARY_INDEX.read_text())["items"]
+            if i["type"] == "scene" and not i["still"] and not i["broken"] and 0 < i.get("sh", 0) < SMALL_PREVIEW and not i["nsfw"]
+            and str(ratings.get(i["id"], "")).lower() not in NSFW_RATINGS]
+
+
+def mark_broken(ids, broken):
+    STILLS.mkdir(parents=True, exist_ok=True)
+    for wid in ids:
+        if broken:
+            broken_mark(wid).touch()
+        else:
+            broken_mark(wid).unlink(missing_ok=True)
+
+
+def render_previews(cfg, limit):
+    """Grab one real frame of each scene from small_previews(), one at a time and off screen. Uses the GPU, about 3 s a scene."""
+    st = load_state()
+    if st["suspended"]:
+        die("LWE is suspended; `lwe resume` first")
+    todo = small_previews(cfg)
+    todo = todo[:limit] if limit else todo
+    if not todo:
+        print("every scene already has a sharp preview")
+        return
+    made = 0
+    tmp = CACHE / "render" / "preview.png"
+    for n, i in enumerate(todo, 1):
+        if load_state()["suspended"]:
+            warn("LWE was suspended meanwhile; stopping here")
+            break
+        size = scene_size(source_dir(cfg, st, i["id"]))
+        good = scene_frame(cfg, st, cfg["primary"], i["id"], size, tmp)
+        if good:
+            STILLS.mkdir(parents=True, exist_ok=True)
+            still = STILLS / f"{i['id']}.jpg"
+            subprocess.run(["magick", str(tmp), "-quality", "93", str(still.with_suffix(".tmp.jpg"))], check=True)
+            os.replace(still.with_suffix(".tmp.jpg"), still)
+            made += 1
+        else:
+            mark_broken([i["id"]], True)
+        print(f"{n}/{len(todo)} {i['id']} {size[0]}x{size[1]}: {'ok' if good else 'no usable frame'}", flush=True)
+    tmp.unlink(missing_ok=True)
+    library_index(cfg)
+    print(f"{made} of {len(todo)} scenes have a real frame now")
+
+
+def quick_still(cfg, st, out, wid, size):
+    """The picture for a wallpaper whose LWE has captured none yet: a frame of the video, the scene drawn once off screen,
+    or, kept apart from the real ones, its best preview. Never waits long: scripts wait for it."""
+    d = source_dir(cfg, st, wid)
+    p = project(d)
+    w, h = size
+    fill = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
+    dest = CACHE / "render" / f"{out}-{wid}.jpg"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(f".{os.getpid()}.png")
+    if p["type"] == "video" and p.get("file"):
+        try:
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", "5", "-i", str(d / p["file"]), "-frames:v", "1", "-vf", fill, str(tmp)],
+                           timeout=20)
+        except subprocess.TimeoutExpired:
+            pass
+        if tmp.exists() and tmp.stat().st_size:
+            os.replace(tmp, frame_path(out, wid))
+            return frame_path(out, wid)
+    elif p["type"] == "scene" and scene_frame(cfg, st, out, wid, size, frame_path(out, wid), 8):
+        return frame_path(out, wid)
+    still = STILLS / f"{wid}.jpg"
+    src = still if still.exists() else preview_of(item_dir(cfg, wid)) or die(f"no preview for {wid}")
+    tmp = dest.with_suffix(f".{os.getpid()}.tmp.jpg")
+    subprocess.run(["magick", f"{src}[0]", "-flatten", "-filter", "Lanczos", "-resize", f"{w}x{h}^", "-gravity", "center",
+                    "-extent", f"{w}x{h}", "-quality", "93", str(tmp)], check=True)
+    os.replace(tmp, dest)
+    return dest
+
+
+def cmd_frame(a, cfg):
+    """Print a still at the output's size for the current wallpaper, e.g. to show with awww while suspended."""
+    st, live = load_state(), live_outputs()
+    out = a.monitor
+    inst = SPAN if st["span"] and out in st["span"]["outputs"] else out
+    wid = st["span"]["id"] if inst == SPAN else st["outputs"].get(out, {}).get("id")
+    wid or die(f"no wallpaper set for {out}")
+    if is_image(wid):
+        print(wid)
+        return
+    fp = frame_path(inst, wid)
+    if not (fp.exists() and fp.stat().st_size):
+        size = live.get(out) or die(f"{out} is not live; cannot size a still")
+        FRAMES.mkdir(parents=True, exist_ok=True)
+        fp = quick_still(cfg, st, inst, wid, size)
+    print(fp)
+
+
+def cmd_sfw(a, cfg):
+    """SFW mode: hide NSFW items from the panel and random picks, and swap any NSFW
+    wallpaper on screen for that output's last safe one (else a random safe one)."""
+    if a.action in ("on", "toggle", "status"):
+        refresh_ratings(cfg)  # only fetches ids not cached yet
+    switched = {}
+    with Lock():
+        st = load_state()
+        if a.action != "status":
+            st["sfw"] = (not st["sfw"]) if a.action == "toggle" else a.action == "on"
+        if st["sfw"] and a.action != "status":
+            if st["span"] and is_nsfw(cfg, st["span"]["id"]):
+                systemctl("stop", UNIT.format(SPAN))
+                st["span"] = None
+            safe = sfw_library(cfg)
+            before = {o: e.get("id") for o, e in st["outputs"].items()}
+            for out, e in st["outputs"].items():
+                if not is_nsfw(cfg, e.get("id")):
+                    continue
+                back = st["last_sfw"].get(out)
+                if not back or is_nsfw(cfg, back) or not (is_image(back) and Path(back).exists() or item_dir(cfg, back).is_dir()):
+                    back = random.choice(safe)["id"] if safe else None
+                if back:
+                    assign(cfg, st, out, back)
+                    switched[out] = back
+        save_state(st)
+        if switched and not st["suspended"]:
+            apply_outputs(cfg, st, list(switched), before)
+    ratings = steam_ratings()
+    if a.json:
+        print(json.dumps({"sfw": st["sfw"], "switched": switched,
+                          "nsfw": [i["id"] for i in library(cfg) if i["nsfw"] or str(ratings.get(i["id"], "")).lower() in NSFW_RATINGS]}))
+    else:
+        print(f"sfw {'on' if st['sfw'] else 'off'}" + "".join(f"; {o} -> {w}" for o, w in switched.items()))
+
+
+def cmd_images(a, cfg):
+    """The picture library for the panel: scan, index, thumbnails."""
+    if a.update:
+        print(json.dumps(image_index(cfg, a.budget, a.jobs)))
+        return
+    try:
+        items = json.loads(IMAGES_INDEX.read_text())["items"]
+    except (OSError, json.JSONDecodeError, KeyError):
+        image_index(cfg, a.budget)
+        items = json.loads(IMAGES_INDEX.read_text())["items"]
+    if a.json:
+        print(json.dumps(items))
+        return
+    for i in items:
+        print(f"{i['w']}x{i['h']:<6} {i['collection']:<24} {i['id']}")
+
+
+def cmd_library(a, cfg):
+    """The Workshop library for the panel: index and preview cards."""
+    if a.broken or a.works:
+        mark_broken(a.broken, True)
+        mark_broken(a.works, False)
+        print(json.dumps(library_index(cfg)))
+        return
+    if a.render is not None:
+        render_previews(cfg, a.render)
+        return
+    if a.small:
+        for i in small_previews(cfg):
+            print(f"{i['sw']}x{i['sh']:<6} {i['id']}")
+        return
+    if a.update or not LIBRARY_INDEX.exists():
+        r = library_index(cfg, a.budget, a.jobs, a.hidden)
+        if a.update:
+            print(json.dumps(r))
+            return
+    print(LIBRARY_INDEX.read_text())
+
+
+def cmd_assets(a, cfg):
+    """Which Wallpaper Engine files LWE gets (the `assets` key)."""
+    if a.rebuild:
+        build, _ = steam_build(cfg)
+        shutil.rmtree(ASSET_COPIES / f"{build}-{ASSET_FIX}", ignore_errors=True)
+    print(assets_dir(cfg) or "Steam's own files")
+
+
+def cmd_props(a, cfg):
+    _, d = resolve(cfg, a.target)
+    r = subprocess.run([cfg["binary"], "--list-properties", str(d)], capture_output=True, text=True, timeout=60)
+    sys.stdout.write(r.stdout)
+    if r.returncode:
+        sys.stderr.write(r.stderr)
+        sys.exit(r.returncode)
+
+
+def cmd_prop(a, cfg):
+    wid, _ = resolve(cfg, a.target)
+    with Lock():
+        st = load_state()
+        cur = st["properties"].setdefault(wid, {})
+        if a.reset is not None:
+            if a.reset:
+                for k in a.reset:
+                    cur.pop(k, None)
+            else:
+                cur.clear()
+        for kv in a.assign:
+            if "=" not in kv:
+                die(f"{kv}: expected key=value")
+            k, v = kv.split("=", 1)
+            cur[k] = v
+        if not cur:
+            st["properties"].pop(wid, None)
+        save_state(st)
+        for k, v in properties_for(cfg, st, wid).items():
+            print(f"{k}={v}")
+        if not st["suspended"]:
+            restart_units(outputs_showing(st, wid))
+
+
+def panel_engine(d):
+    """lwe setting names/values -> the Noctalia panel's (W-Engine's) form keys."""
+    out = {}
+    for k, v in d.items():
+        if k in ("extra_args", "screenshot_delay"):
+            continue
+        if k == "fullscreen_pause":
+            k, v = "no_fullscreen_pause", not v
+        elif k == "media" and isinstance(v, bool):
+            v = "on" if v else "off"
+        elif k == "fullscreen_pause_ignore_appid":
+            v = ", ".join(v)
+        out[k] = v
+    return out
+
+
+def typed_prop(v):
+    if v in ("true", "false"):
+        return v == "true"
+    try:
+        f = float(v)
+        return int(f) if f.is_integer() and "." not in v else f
+    except (TypeError, ValueError):
+        return v
+
+
+def opt_show(cfg, st):
+    """Everything the panel's forms need, from lwe's own state: `base` is what an unset
+    default means (built-in < [defaults]), `inherited` what an unset per-wallpaper key means."""
+    base = {k: v[0] for k, v in SETTINGS.items()}
+    base.update({k: v for k, v in cfg.get("defaults", {}).items() if k in SETTINGS})
+    ids = set(st["settings"]) | set(st["properties"])
+    return {"base": panel_engine(base),
+            "inherited": panel_engine({**base, **st["settings_defaults"]}),
+            "defaults": panel_engine(st["settings_defaults"]),
+            "options": {i: {"engine": panel_engine(st["settings"].get(i, {})),
+                            "properties": {k: typed_prop(v) for k, v in st["properties"].get(i, {}).items()}}
+                        for i in sorted(ids)}}
+
+
+def cmd_opt(a, cfg):
+    """Per-wallpaper (or default) engine settings from the CLI or the Noctalia panel, persisted in state."""
+    if a.show:
+        print(json.dumps(opt_show(cfg, load_state())))
+        return
+    if a.target and "=" in a.target:  # `opt --defaults k=v`: argparse took k=v as TARGET
+        a.assign.insert(0, a.target)
+        a.target = None
+    if not a.defaults and not a.target:
+        die("opt needs TARGET or --defaults")
+    wid = resolve(cfg, a.target)[0] if a.target else None
+    with Lock():
+        st = load_state()
+        cur = st["settings_defaults"] if a.defaults else st["settings"].setdefault(wid, {})
+        before = dict(cur)
+        if a.replace_json is not None:
+            doc = json.loads(a.replace_json or "{}")
+            engine = doc.get("engine", doc) if isinstance(doc, dict) else die("--replace-json wants an object")
+            cur.clear()
+            cur.update(engine_settings(engine))
+            if wid and "properties" in doc:
+                props = {k: ("true" if v is True else "false" if v is False else str(v))
+                         for k, v in (doc["properties"] or {}).items()}
+                if props:
+                    st["properties"][wid] = props
+                else:
+                    st["properties"].pop(wid, None)
+        if a.reset is not None:
+            for k in (a.reset or list(cur)):
+                cur.pop(k, None)
+        cur.update(engine_settings(dict(kv.split("=", 1) for kv in a.assign if "=" in kv)))
+        if a.defaults and a.clear_overrides:
+            changed = {k for k in set(before) | set(cur) if before.get(k) != cur.get(k)}
+            for entry in st["settings"].values():
+                for k in changed:
+                    entry.pop(k, None)
+            st["settings"] = {i: e for i, e in st["settings"].items() if e}
+        if wid and not cur:
+            st["settings"].pop(wid, None)
+        save_state(st)
+        print(json.dumps(cur, sort_keys=True))
+        if not st["suspended"]:
+            restart_units(list(managed(st)) if a.defaults else outputs_showing(st, wid))
+
+
+def cmd_unset(a, cfg):
+    """Forget an output's wallpaper and stop its unit (the panel's Stop)."""
+    with Lock():
+        st = load_state()
+        st["outputs"].pop(a.monitor, None)
+        save_state(st)
+    systemctl("stop", UNIT.format(a.monitor))
+
+
+def cmd_shrink(a, cfg):
+    """Re-encode a video item at lower resolution and load that copy instead (a 4K video at 1080p: about 560 MB less VRAM)."""
+    wid, d = resolve(cfg, a.target)
+    with Lock():
+        st = load_state()
+        if a.undo:
+            st["overrides"].pop(wid, None)
+            save_state(st)
+            print(f"{wid}: override removed (copy kept under {DATA / 'overrides'})")
+        else:
+            p = project(d)
+            if p["type"] != "video" or not p.get("file"):
+                die(f"{wid}: only video items can be shrunk (type {p['type'] or '?'})")
+            dest = DATA / "overrides" / f"{d.name}-{a.height}p"
+            dest.mkdir(parents=True, exist_ok=True)
+            for f in d.iterdir():
+                if f.is_file() and f.name != p["file"]:
+                    shutil.copy2(f, dest / f.name)
+            out = dest / p["file"]
+            if not out.exists():
+                tmp = dest / ("tmp-" + Path(p["file"]).stem + ".mp4")
+                enc = ["-c:v", "h264_nvenc", "-preset", "p6", "-cq", "21"] if not a.cpu else ["-c:v", "libx264", "-crf", "20"]
+                subprocess.run(["ffmpeg", "-v", "error", "-y", *(["-hwaccel", "cuda"] if not a.cpu else []),
+                                "-i", str(d / p["file"]), "-an", "-vf", f"scale=-2:{a.height}:flags=lanczos",
+                                *enc, "-g", "48", "-movflags", "+faststart", str(tmp)], check=True)
+                os.replace(tmp, out)
+            st["overrides"][wid] = str(dest)
+            save_state(st)
+            print(f"{wid}: now loads {dest}")
+        if not st["suspended"]:
+            restart_units(outputs_showing(st, wid))
+
+
+def cmd_span(a, cfg):
+    with Lock():
+        st = load_state()
+        if a.off:
+            systemctl("stop", UNIT.format(SPAN))
+            st["span"] = None
+            save_state(st)
+            outs = list(managed(st))
+        else:
+            wid, _ = resolve(cfg, a.target)
+            outs = a.outputs.split(",")
+            for o in outs:
+                systemctl("stop", UNIT.format(o))
+            st["span"] = {"id": wid, "outputs": outs}
+            st["used"][wid] = int(time.time())
+            save_state(st)
+            outs = [SPAN]
+        if not st["suspended"]:
+            restart_units(outs)
+
+
+def cmd_argv(a, cfg):
+    st = load_state()
+    env = [f"{k}={v}" for k, v in build_env(cfg, st, a.monitor).items()]
+    print(shlex.join((["env"] + env if env else []) + build_argv(cfg, st, a.monitor)))
+
+
+def cmd_exec(a, cfg):
+    """ExecStart of lwe@.service: exec LWE in place so systemd tracks and signals it directly."""
+    st = load_state()
+    argv, env = build_argv(cfg, st, a.monitor), build_env(cfg, st, a.monitor)
+    FRAMES.mkdir(parents=True, exist_ok=True)
+    if "DBUS_SESSION_BUS_ADDRESS" in env:
+        private_bus(Path(env["DBUS_SESSION_BUS_ADDRESS"].split("=", 1)[1]))
+    print("lwe: exec " + shlex.join([f"{k}={v}" for k, v in env.items()] + argv), file=sys.stderr, flush=True)
+    os.execvpe(argv[0], argv, {**os.environ, **env})
+
+
+BUS_CONF = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>unix:path={sock}</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
+</busconfig>
+"""
+
+
+def private_bus(sock):
+    """An empty session bus for one unit. LWE r627 polls MPRIS Position with a blocking call
+    on every frame (MediaSource::update never advances m_nextUpdate) and never forgets a
+    player that quit, logging ~30 errors/s per process. Items that don't use media get a
+    bus with no players on it. The daemon is a child in the unit's cgroup and dies with it;
+    LWE stays MainPID, which the surface checks rely on."""
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    sock.unlink(missing_ok=True)
+    conf = RUNTIME / f"{sock.name}.conf"
+    conf.write_text(BUS_CONF.format(sock=sock))
+    subprocess.Popen(["dbus-daemon", f"--config-file={conf}", "--nofork", "--nopidfile"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    for _ in range(100):
+        if sock.exists():
+            return
+        time.sleep(0.02)
+    warn(f"private bus {sock} did not come up; LWE will fail to reach D-Bus")
+
+
+def cmd_live(a, cfg):
+    """ExecCondition: skip the unit cleanly (no failure, no restart loop) while its output is absent."""
+    st = load_state()
+    outs = (st["span"] or {}).get("outputs", []) if a.monitor == SPAN else [a.monitor]
+    if st["suspended"]:
+        print(f"lwe: suspended, not starting {a.monitor}", file=sys.stderr)
+        sys.exit(1)
+    if a.monitor != SPAN and is_image(st["outputs"].get(a.monitor, {}).get("id")):
+        print(f"lwe: {a.monitor} shows a still image (awww), not starting", file=sys.stderr)
+        sys.exit(1)
+    live = live_outputs()
+    missing = [o for o in outs if o not in live]
+    if missing:
+        print(f"lwe: {','.join(missing)} not live, not starting", file=sys.stderr)
+        sys.exit(1)
+
+
+def busy(cfg):
+    """The `busy` command says the GPU has better things to do (a game runs): draw no extra stills now."""
+    try:
+        return bool(cfg.get("busy")) and subprocess.run(["sh", "-c", cfg["busy"]], capture_output=True, timeout=5).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def cmd_post(a, cfg):
+    """ExecStartPost: fork, wait for the still the new process captures, run [[hooks.frame]]."""
+    if os.fork():
+        return
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    t0 = time.time() - 1
+    st = load_state()
+    inst = a.monitor
+    wid = st["span"]["id"] if inst == SPAN and st["span"] else st["outputs"].get(inst, {}).get("id")
+    native = cfg.get("outputs", {}).get(inst, {}).get("native_playlist")
+    if native:
+        wid = f"playlist-{native}"
+    fp = frame_path(inst, wid)
+    d = item_dir(cfg, wid) if not native else None
+    # Nothing renders while the session is locked (boot opens hyprlock) or behind a fullscreen
+    # window, so wait as long as this start's LWE lives; a restart retires this waiter.
+    pid = int(os.environ.get("MAINPID") or 0)
+    if pid and wid and not native and not is_image(wid) and not wait_frame(fp, t0, 6, lambda: pid_alive(pid)):
+        # Covered by windows. Make the still now, so that the lock screen and a retint need not wait for it.
+        size = live_outputs().get(inst)
+        if size and pid_alive(pid) and not fresh_bad(fp, t0) and not busy(cfg) and load_state()["outputs"].get(inst, {}).get("id") == wid:
+            quick_still(cfg, st, inst, wid, size)
+    if not (wait_frame(fp, t0, 86400, lambda: pid_alive(pid)) if pid else wait_frame(fp, t0, 120)):
+        fp = preview_still(d, fp) if fresh_bad(fp, t0) else None  # garbage still: hooks get the preview
+        if not fp:
+            os._exit(0)  # LWE exited (or no MAINPID and nothing in 120 s): the next start will try again
+    outs = st["span"]["outputs"] if inst == SPAN else [inst]
+    run_frame_hooks(cfg, inst, outs, wid, fp, d)
+    os._exit(0)
+
+
+def image_hooks(cfg, out, path):
+    """[[hooks.frame]] for an image: the picture is its own still. Detached like _post."""
+    if os.fork():
+        return
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    try:
+        run_frame_hooks(cfg, out, [out], path, Path(path), None)
+    finally:
+        os._exit(0)
+
+
+def run_frame_hooks(cfg, inst, outs, wid, fp, d):
+    env = dict(os.environ, LWE_MONITOR=inst, LWE_ID=wid, LWE_FRAME=str(fp), LWE_DIR=str(d or ""),
+               LWE_PREVIEW=str(preview_of(d) or "") if d else "",
+               LWE_PRIMARY="1" if cfg["primary"] in outs else "0")
+    for h in cfg.get("hooks", {}).get("frame", []):
+        if h.get("outputs") and not set(h["outputs"]) & set(outs):
+            continue
+        r = subprocess.run(["sh", "-c", h["command"]], env=env, capture_output=True, text=True, timeout=120)
+        if r.returncode:
+            print(f"lwe: hook failed ({r.returncode}): {h['command']}\n{r.stderr}", file=sys.stderr)
+
+
+def cmd_theme(a, cfg):
+    """[hooks] theme: recolour the desktop from a still. The panel calls it after a manual pick on the primary output."""
+    command = cfg.get("hooks", {}).get("theme")
+    if command:
+        os.execvpe("sh", ["sh", "-c", command], {**os.environ, "LWE_FRAME": a.frame, "LWE_MONITOR": cfg["primary"]})
+
+
+def cmd_debug(a, cfg):
+    """Run one output in the foreground with extra flags (--render-debug, --dump-structure), then hand back."""
+    st = load_state()
+    argv = build_argv(cfg, st, a.monitor) + a.extra
+    systemctl("stop", UNIT.format(a.monitor))
+    print("lwe: " + shlex.join(argv), file=sys.stderr)
+    try:
+        subprocess.run(argv)
+    except KeyboardInterrupt:
+        pass
+    if not st["suspended"]:
+        systemctl("start", UNIT.format(a.monitor))
+
+
+def cmd_preview(a, cfg):
+    _, d = resolve(cfg, a.target)
+    subprocess.run([cfg["binary"], "--window", a.geometry, "--silent", "--fps", "30", *assets_args(cfg), str(d)])
+
+
+def drawing_errors(inst):
+    """What LWE could not draw since the unit's last start, from the journal. LWE keeps running with
+    the object missing, so nothing else shows it. None when the unit has not run in the last 14 days."""
+    r = subprocess.run(["journalctl", "--user", "-u", UNIT.format(inst), "--since", "-14 days", "-o", "json",
+                        "--output-fields=MESSAGE", "--no-pager"], capture_output=True, text=True)
+    return parse_errors(r.stdout.splitlines())
+
+
+def parse_errors(lines):
+    run = None
+    for raw in lines:
+        try:
+            row = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        msg = row.get("MESSAGE")
+        if isinstance(msg, list):  # journald sends bytes for non-UTF-8 text
+            msg = bytes(msg).decode(errors="replace")
+        if not isinstance(msg, str):
+            continue
+        if msg.startswith("lwe: exec "):
+            m = re.search(r"--(?:bg|playlist) (\S+)", msg)
+            run = {"id": Path(m.group(1)).name if m else "?", "at": int(row.get("__REALTIME_TIMESTAMP", 0)) // 1000000,
+                   "objects": set(), "why": {}, "start": ""}
+        if not run:
+            continue
+        if m := re.search(r"Failed to setup object (\d+)", msg):
+            run["objects"].add(m.group(1))
+        if "Failed to make egl current" in msg:
+            run["start"] = "the graphics driver refused a drawing surface"
+        for text in re.findall(r"ERROR: \d+:\d+: (.+)", msg):
+            if "compilation terminated" not in text:
+                run["why"][text.strip()] = run["why"].get(text.strip(), 0) + 1
+    return run
+
+
+def engine_version():
+    r = subprocess.run(["pacman", "-Q", "linux-wallpaperengine-git"], capture_output=True, text=True)
+    return r.stdout.split()[-1] if r.returncode == 0 and r.stdout.strip() else ""
+
+
+def cmd_doctor(a, cfg):
+    ok = True
+
+    def line(good, msg):
+        nonlocal ok
+        ok &= good
+        print(("ok   " if good else "FAIL ") + msg)
+
+    line(shutil.which(cfg["binary"]) is not None, f"binary {cfg['binary']}")
+    line(cfg["workshop"].is_dir(), f"workshop {cfg['workshop']} ({len(library(cfg))} items)")
+    line(CONFIG.exists(), f"config {CONFIG}")
+    line(importlib.util.find_spec("PIL") is not None, "python-pillow (previews)")
+    unit = HOME / ".config/systemd/user/lwe@.service"
+    line(unit.exists(), f"unit {unit}")
+    env = systemctl("show-environment").stdout
+    line("WAYLAND_DISPLAY=" in env, "systemd user env has WAYLAND_DISPLAY")
+    line("HYPRLAND_INSTANCE_SIGNATURE=" in env, "systemd user env has HYPRLAND_INSTANCE_SIGNATURE")
+    st, live, procs = load_state(), live_outputs(), lwe_processes()
+    for o in all_outputs(cfg, st, live):
+        r = info_for(cfg, st, o, live, procs)
+        if r["type"] == "image" and r["live"]:
+            line(r["surface"], f"{o}: image {r['id']} shown by awww={r['surface']}")
+        elif r["id"] and r["live"] and not st["suspended"]:
+            line(r["state"] == "active" and r["surface"], f"{o}: {r['state']}, surface={r['surface']}, {r['title']}")
+            if r["source"] != r["dir"]:
+                print(f"     {o}: loads override {r['source']}")
+        for pid in r["strays"]:
+            line(False, f"{o}: stray LWE {pid} outside lwe@ (another wallpaper tool?)")
+    for inst, pid in ((i, unit_info(i)["MainPID"]) for i in managed(st)):
+        if not pid:
+            continue
+        try:
+            env = dict(x.split("=", 1) for x in open(f"/proc/{pid}/environ").read().split("\0") if "=" in x)
+        except OSError:
+            continue
+        bus = "private bus" if "/lwe/bus-" in env.get("DBUS_SESSION_BUS_ADDRESS", "") else "session bus (media on)"
+        audio = "audio blocked" if env.get("PIPEWIRE_REMOTE", "").startswith("lwe-") else "audio open"
+        snd = sum(1 for f in Path(f"/proc/{pid}/fd").iterdir() if os.path.realpath(f).startswith("/dev/snd/"))
+        line(snd == 0 or audio == "audio open", f"{inst}: {bus}, {audio}, {snd} /dev/snd fds")
+    for inst in managed(st):
+        run = drawing_errors(inst)
+        if not run:
+            continue
+        when = f"{datetime.fromtimestamp(run['at']):%m-%d %H:%M}"
+        if not (run["objects"] or run["why"] or run["start"]):
+            print(f"ok   {inst}: {run['id']} drew without errors (last start {when})")
+            continue
+        why = run["start"] or "; ".join(sorted(run["why"], key=run["why"].get, reverse=True)[:2]) or "see the journal"
+        print(f"WARN {inst}: {run['id']} has {len(run['objects'])} part(s) that could not be drawn "
+              f"(last start {when}): {why}")
+    if cfg["assets"] == "patched":
+        d = assets_dir(cfg)
+        line(bool(d), f"assets {d or 'copy failed, using Steam files'} (particle fix, upstream issue #761)")
+        if (v := engine_version()) and ASSET_FIX_ENGINE not in v:
+            print(f"note linux-wallpaperengine is now {v}: if PR #763 is in it, delete `assets = \"patched\"` from {CONFIG}")
+    bad = sorted(FRAMES.glob("*.bad.png"), key=lambda p: p.stat().st_mtime)
+    if bad:
+        print(f"note {len(bad)} garbage still(s) discarded, latest {bad[-1].name} "
+              f"{datetime.fromtimestamp(bad[-1].stat().st_mtime):%m-%d %H:%M}; previews were used instead")
+    line(bool(awww_showing()), "awww-daemon answers (pictures)")
+    line(cfg["images"]["root"].is_dir(), f"images {cfg['images']['root']}")
+    sys.exit(0 if ok else 1)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="lwe", description=__doc__.split("\n")[0])
+    sp = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, help_):
+        p = sp.add_parser(name, help=help_)
+        p.set_defaults(fn=fn)
+        return p
+
+    p = add("set", cmd_set, "set a wallpaper (id, directory, preview path, image file, or 'random')")
+    p.add_argument("target")
+    p.add_argument("-m", "--monitor", help="output name or 'all' (default: focused)")
+    p.add_argument("--type", choices=["scene", "video", "web", "image"], help="with 'random'")
+    p.add_argument("--wait", action="store_true", help="wait for the rendered still and print its path")
+    p.add_argument("--timeout", type=float, default=20)
+    p = add("get", cmd_get, "show what each output runs")
+    p.add_argument("monitor", nargs="?")
+    p.add_argument("--json", action="store_true")
+    p = add("image", cmd_image, "print the best still for an output (rendered frame, else preview)")
+    p.add_argument("monitor", nargs="?")
+    p = add("frame", cmd_frame, "print a still at output size, making one if none was captured yet")
+    p.add_argument("monitor")
+    p = add("theme", cmd_theme, "run [hooks] theme with a still, to recolour the desktop from it")
+    p.add_argument("frame")
+    p = add("list", cmd_list, "list the Workshop library")
+    p.add_argument("--type", choices=["scene", "video", "web"])
+    p.add_argument("--json", action="store_true")
+    p = add("sfw", cmd_sfw, "SFW mode: hide Questionable/Mature items and swap any on screen")
+    p.add_argument("action", nargs="?", default="status", choices=["on", "off", "toggle", "status"])
+    p.add_argument("--json", action="store_true")
+    p = add("images", cmd_images, "index [images].root and build thumbnails (the panel's Images tab)")
+    p.add_argument("--update", action="store_true", help="rescan, then print {total, made, pending, changed}")
+    p.add_argument("--budget", type=float, default=0, help="seconds to spend on previews (0: all)")
+    p.add_argument("--jobs", type=int, default=4, help="previews to build at a time")
+    p.add_argument("--json", action="store_true")
+    p = add("library", cmd_library, "index the Workshop library and build preview cards (the panel's Live items)")
+    p.add_argument("--update", action="store_true", help="rescan, then print {total, made, pending, changed}")
+    p.add_argument("--budget", type=float, default=0, help="seconds to spend on previews (0: all)")
+    p.add_argument("--jobs", type=int, default=4, help="previews to build at a time")
+    p.add_argument("--hidden", action="store_true", help="large previews also for items the safe filter hides")
+    p.add_argument("--small", action="store_true", help="list the scenes whose author only shipped a small preview")
+    p.add_argument("--render", type=int, nargs="?", const=0, metavar="N",
+                   help="draw those scenes once, off screen, for a sharp preview (uses the GPU; N: only the first N)")
+    p.add_argument("--broken", nargs="+", default=[], metavar="ID", help="mark scenes LWE draws wrong: the picker says so and shows the author's picture")
+    p.add_argument("--works", nargs="+", default=[], metavar="ID", help="take that mark off again")
+    p = add("assets", cmd_assets, "print the asset directory LWE gets; with assets = \"patched\", build it")
+    p.add_argument("--rebuild", action="store_true", help="copy Steam's files again (stop the units first)")
+    p = add("restore", cmd_reconcile, "start every saved output that is live (alias of reconcile)")
+    p.set_defaults(attempts=5, delay=2)
+    p = add("reconcile", cmd_reconcile, "make units match live outputs; restart surfaceless LWEs")
+    p.add_argument("--attempts", type=int, default=5)
+    p.add_argument("--delay", type=float, default=2)
+    p = add("stop", cmd_stop, "stop an output's unit (or all)")
+    p.add_argument("monitor", nargs="?")
+    p = add("restart", cmd_restart, "restart an output's unit (or all live)")
+    p.add_argument("monitor", nargs="?")
+    add("suspend", cmd_suspend, "stop all units and keep them stopped until `lwe resume` or a reboot (frees the VRAM)")
+    add("resume", cmd_resume, "undo suspend and reconcile")
+    p = add("props", cmd_props, "list a wallpaper's user properties (LWE --list-properties)")
+    p.add_argument("target")
+    p = add("prop", cmd_prop, "set/reset per-wallpaper properties (--set-property), persisted")
+    p.add_argument("target")
+    p.add_argument("assign", nargs="*", metavar="key=value")
+    p.add_argument("--reset", nargs="*", metavar="key", help="drop keys (all if none given)")
+    p = add("opt", cmd_opt, "set/reset engine settings per wallpaper or as defaults, persisted")
+    p.add_argument("target", nargs="?")
+    p.add_argument("assign", nargs="*", metavar="key=value")
+    p.add_argument("--defaults", action="store_true", help="edit the defaults instead of one wallpaper")
+    p.add_argument("--reset", nargs="*", metavar="key")
+    p.add_argument("--replace-json", metavar="JSON", help="replace the whole table: {engine:{...}, properties:{...}}")
+    p.add_argument("--clear-overrides", action="store_true", help="with --defaults: drop changed keys from every wallpaper")
+    p.add_argument("--show", action="store_true", help="print defaults and every override as JSON (panel form keys)")
+    p = add("unset", cmd_unset, "forget an output's wallpaper and stop it")
+    p.add_argument("monitor")
+    p = add("shrink", cmd_shrink, "load a lower-resolution re-encode of a video item")
+    p.add_argument("target")
+    p.add_argument("--height", type=int, default=1080)
+    p.add_argument("--cpu", action="store_true", help="libx264 instead of NVENC")
+    p.add_argument("--undo", action="store_true")
+    p = add("span", cmd_span, "span one wallpaper across outputs (--screen-span)")
+    p.add_argument("target", nargs="?")
+    p.add_argument("outputs", nargs="?", help="comma-separated, e.g. HDMI-A-1,DP-1")
+    p.add_argument("--off", action="store_true")
+    p = add("argv", cmd_argv, "print the LWE command a unit would run")
+    p.add_argument("monitor")
+    p = add("debug", cmd_debug, "run an output in the foreground with extra LWE flags")
+    p.add_argument("monitor")
+    p.add_argument("extra", nargs=argparse.REMAINDER)
+    p = add("preview", cmd_preview, "open a wallpaper in a window")
+    p.add_argument("target")
+    p.add_argument("--geometry", default="0x0x1280x720", help="XxYxWxH")
+    add("doctor", cmd_doctor, "check the setup")
+    for name, fn in (("exec", cmd_exec), ("_live", cmd_live), ("_post", cmd_post)):
+        p = sp.add_parser(name)
+        p.add_argument("monitor")
+        p.set_defaults(fn=fn)
+
+    a = ap.parse_args()
+    if a.cmd == "span" and not a.off and not (a.target and a.outputs):
+        ap.error("span needs TARGET OUTPUTS, or --off")
+    if a.cmd == "debug" and a.extra[:1] == ["--"]:
+        a.extra = a.extra[1:]
+    try:
+        a.fn(a, load_config())
+    except ImportError as e:
+        die("install python-pillow, previews need it" if e.name == "PIL" else str(e))
+
+
+if __name__ == "__main__":
+    main()

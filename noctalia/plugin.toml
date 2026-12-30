@@ -1,0 +1,53 @@
+id = "suz/lwe"
+name = "Wallpaper Engine (lwe)"
+version = "0.4.0"
+plugin_api = 60
+author = "Motaphe"
+license = "MIT"
+dependencies = ["lwe"]
+icon = "movie"
+description = "Wallpaper Engine items and pictures in one picker, on the lwe backend"
+tags = ["wallpaper", "desktop"]
+
+[[setting]]
+key = "sync_colors"
+type = "bool"
+label_key = "settings.sync_colors.label"
+description_key = "settings.sync_colors.description"
+default = false
+
+[[setting]]
+key = "retint_on_cycle"
+type = "bool"
+label_key = "settings.retint_on_cycle.label"
+description_key = "settings.retint_on_cycle.description"
+default = false
+
+[[setting]]
+key = "grid_columns"
+type = "int"
+label_key = "settings.grid_columns.label"
+description_key = "settings.grid_columns.description"
+default = 7
+min = 2
+max = 12
+
+[[widget]]
+id = "widget"
+entry = "widget.luau"
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 2740
+height = 1760
+placement = "attached"
+keyboard_focus = "exclusive"
+capture_keys = [
+	"Left", "Right", "Up", "Down", "Prior", "Next", "Home", "End", "Return", "KP_Enter", "slash",
+	"ctrl+Left", "ctrl+Right", "ctrl+Up", "ctrl+Down", "ctrl+f", "ctrl+e", "ctrl+g", "ctrl+i", "ctrl+r", "ctrl+s", "F1",
+]
+
+[[service]]
+id = "service"
+entry = "service.luau"

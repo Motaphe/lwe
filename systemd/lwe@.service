@@ -1,0 +1,17 @@
+[Unit]
+Description=linux-wallpaperengine on %i
+Documentation=https://github.com/Motaphe/lwe
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+Slice=background-graphical.slice
+ExecCondition=%h/.local/bin/lwe _live %i
+ExecStart=%h/.local/bin/lwe exec %i
+ExecStartPost=-%h/.local/bin/lwe _post %i
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=5

@@ -1,0 +1,35 @@
+# ~/.config/lwe/config.toml. Every key is optional. `lwe doctor` checks the result.
+
+# primary = "DP-1"     # the monitor `lwe image` and the theme hook follow; a list takes the first one this PC has
+# workshop = "~/.local/share/Steam/steamapps/workshop/content/431960"
+assets = "patched"     # brings particles back until linux-wallpaperengine has PR #763; delete the line then
+# busy = "pgrep -x gamescope"   # exit 0: a game runs, draw no extra stills now
+
+[defaults]
+fps = 30
+scaling = "fill"       # stretch, fit, fill, default
+silent = true
+fullscreen_pause = true
+
+# [outputs.HDMI-A-1]
+# fps = 24
+
+# [wallpapers.1234567890]         # a Workshop id
+# extra_args = ["--render-debug", "skip-object=42"]
+
+[images]
+root = "~/Pictures/wallpapers"
+# exclude = ["avatars"]           # folders under root to leave out
+# prefer = ["mine"]               # which copy to keep of identical files
+transition = ["grow", "wipe", "fade"]
+transition_seconds = 1.0
+
+# Recolour the desktop from the wallpaper. The picker runs this after you pick one on the primary monitor.
+# [hooks]
+# theme = 'matugen image "$LWE_FRAME"'
+
+# Runs each time a monitor shows a new wallpaper, once its still is there. Also set: LWE_MONITOR, LWE_ID, LWE_DIR,
+# LWE_PREVIEW and LWE_PRIMARY (1 or 0).
+# [[hooks.frame]]
+# outputs = ["DP-1"]
+# command = 'magick "$LWE_FRAME" -blur 0x12 ~/.cache/lockscreen.png'
